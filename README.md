@@ -1,10 +1,10 @@
-# volta-revival
+# volta-revival-35B
 
 **Qwen4-35B-A3B on one Tesla V100.** This inference server runs **Qwen4-35B-A3B** with a **524,288-token context** on a single Tesla
 V100 32 GB. It processes a 30,000-token prompt in about 4.5 seconds and generates 130 to 280
 tokens a second, depending on the text. It also reads images and video, at no cost to text speed.
 
-This repository is the Qwen4 line of [ninfer-v100-fast](https://github.com/ddominet/ninfer-v100-fast).
+This repository is the Qwen4 line of [volta-revival-27B](https://github.com/ddominet/volta-revival-27B) (formerly ninfer-v100-fast).
 That project forked [geoffwatts/ninfer-v100](https://github.com/geoffwatts/ninfer-v100) to serve
 Qwen3.8-27B. This Qwen4 engine uses a different base: it extends the V100 port and Qwen4 support
 from [NInfer-3090](https://github.com/ashalliants/ninfer-3090). Both lines trace back to
@@ -179,7 +179,7 @@ runs nothing else needs at least 32 GB; 64 GB was the tested size, shared with a
 `one-session` profile needs about 6 GiB less. Sizes other than the tested one were not tried.
 
 ```bash
-git clone https://github.com/ddominet/volta-revival.git && cd volta-revival
+git clone https://github.com/ddominet/volta-revival-35B.git && cd volta-revival-35B
 
 # 1. Build the server (an hour the first time on 16 cores)
 scripts/v100_build.sh ninfer-serve
@@ -321,7 +321,7 @@ lists every change with its measured effect.
   in [CONTRIBUTORS.md](CONTRIBUTORS.md).
 - [Neroued/ninfer](https://github.com/Neroued/ninfer), the original NInfer repository.
 - [geoffwatts/ninfer-v100](https://github.com/geoffwatts/ninfer-v100), the V100 fork from which
-  [ninfer-v100-fast](https://github.com/ddominet/ninfer-v100-fast) originated.
+  [volta-revival-27B](https://github.com/ddominet/volta-revival-27B) (formerly ninfer-v100-fast) originated.
 - [Infernix](https://github.com/wallawalla47/infernix), source of the Qwen4 model code: forward
   pass, expert cache, elastic attention cache and drafter rules.
 - [Unsloth](https://huggingface.co/unsloth) for the GGUF files.
