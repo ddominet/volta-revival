@@ -16,7 +16,7 @@ from .proposal import DEFAULT_RANKING, add_official_proposal
 from .qwen3_5 import build_model
 from . import dsv4, dsv4_engram, dsv4_model, inkling2, inkling2_model, qwen4_exp
 from .recipe import Recipe
-from .sources.gguf import GgufModel
+from .sources.gguf import GgufFile, GgufModel
 from .sources.gguf_ternary import GGUFFile
 from .sources.safetensors import SafetensorsSource
 from .ternary import RECIPES as TERNARY_RECIPES
@@ -167,7 +167,28 @@ def main(argv=None):
     parser.add_argument(
         "--mtp-gguf",
         type=_path_or_url,
-        help="GGUF: add the drafter from this GGUF, component mtp (Strata's mtp-q2_0.gguf) or dspark (Inkling-2)",
+        help="GGUF: add the drafter from this GGUF, component mtp (Strata's mtp-q2_0.gguf, or a NextN drafter "
+        "GGUF such as nokeepai's mtp-*-Q8_0.gguf, which replaces the model GGUF's own) or dspark (Inkling-2)",
+    )
+    parser.add_argument(
+        "--ple-gguf",
+        type=Path,
+        help="qwen4exp GGUF: read the PLE n-gram table (per_layer_token_embd.weight) from this GGUF file instead "
+        "of the model's, e.g. a Q8_0 table in place of a Q5_1 one",
+    )
+    parser.add_argument(
+        "--mixed-experts",
+        choices=qwen4_exp.MIXED_EXPERT_MODES,
+        default="q8_0",
+        help="qwen4exp GGUF: a layer whose expert types form no engine record (gate and up of different types) "
+        "is re-encoded as Q8_0 (default, nearly exact), as the model's most common record (dominant: "
+        "llama.cpp's quantizers, needs --ggml-base, optional --imatrix), or refused",
+    )
+    parser.add_argument("--imatrix", type=Path, help="with --mixed-experts dominant: llama.cpp importance matrix")
+    parser.add_argument(
+        "--ggml-base",
+        default=os.environ.get("NINFER_GGML_BASE_DLL"),
+        help="with --mixed-experts dominant: llama.cpp's ggml-base library (default $NINFER_GGML_BASE_DLL)",
     )
     parser.add_argument(
         "--mmproj",
@@ -195,6 +216,11 @@ def main(argv=None):
         raise ValueError("a GGUF model supplies only the text component and takes no --source")
     if not gguf and (args.ngram_out or args.ngram_reuse or args.mtp_gguf or args.mmproj):
         raise ValueError("--ngram-out, --ngram-reuse, --mtp-gguf and --mmproj apply to a GGUF model")
+    qwen4_only = args.ple_gguf or args.mixed_experts != "q8_0" or args.imatrix
+    if not gguf and qwen4_only:
+        raise ValueError("--ple-gguf, --mixed-experts and --imatrix apply to a qwen4exp GGUF model")
+    if args.imatrix and args.mixed_experts != "dominant":
+        raise ValueError("--imatrix weights --mixed-experts dominant only")
     if args.ngram_out and args.ngram_reuse:
         raise ValueError("--ngram-reuse and --ngram-out are exclusive")
     ngram_out = None
@@ -207,8 +233,9 @@ def main(argv=None):
             if architecture == dsv4.ARCHITECTURE:
                 # DeepSeek-V4.1-Flash: the Engram volume is opt-in (--ngram-out or --ngram-reuse, 110 GB); no
                 # subsets or optional components yet.
-                if args.subset or args.mtp_gguf or args.mmproj:
-                    raise ValueError("a deepseek41 GGUF takes none of --subset, --mtp-gguf and --mmproj")
+                if args.subset or args.mtp_gguf or args.mmproj or qwen4_only:
+                    raise ValueError("a deepseek41 GGUF takes none of --subset, --mtp-gguf, --mmproj and the "
+                                     "qwen4exp options")
                 if "tokenizer.json" not in overrides:
                     raise ValueError(
                         "a deepseek41 GGUF needs the checkpoint's tokenizer: --resource tokenizer.json=PATH "
@@ -226,8 +253,8 @@ def main(argv=None):
                     dsv4_engram.bind(config, dsv4_engram.new_volume_id())
             elif architecture == inkling2.ARCHITECTURE:
                 # Inkling-2-Mini: --mtp-gguf takes the DSpark drafter's GGUF, --mmproj the vision tower's.
-                if args.subset or args.ngram_out or args.ngram_reuse:
-                    raise ValueError("an inkling2 GGUF takes none of --subset and --ngram-*")
+                if args.subset or args.ngram_out or args.ngram_reuse or qwen4_only:
+                    raise ValueError("an inkling2 GGUF takes none of --subset, --ngram-* and the qwen4exp options")
                 missing = sorted({"tokenizer.json", "tokenizer_config.json"} - overrides.keys())
                 if missing:
                     raise ValueError(
@@ -240,12 +267,28 @@ def main(argv=None):
             else:
                 mtp = stack.enter_context(GgufModel(args.mtp_gguf)) if args.mtp_gguf else None
                 mmproj = stack.enter_context(GgufModel(args.mmproj)) if args.mmproj else None
+                if args.ple_gguf:
+                    table = GgufFile(args.ple_gguf).tensors.get(qwen4_exp.PLE_TABLE)
+                    if table is None:
+                        raise ValueError(f"{args.ple_gguf} holds no {qwen4_exp.PLE_TABLE}")
+                    old = base.replace_tensor(table)
+                    print(f"n-gram table: {table.type.name} rows from {args.ple_gguf} (the model's are {old.type.name})",
+                          flush=True)
+                policy = qwen4_exp.MixedExperts(args.mixed_experts)
+                if args.mixed_experts == "dominant":
+                    from .requant_experts import Ggml, Importance
+
+                    if not args.ggml_base:
+                        raise ValueError("--mixed-experts dominant needs --ggml-base (llama.cpp's libggml-base)")
+                    policy.ggml = Ggml(args.ggml_base)
+                    policy.importance = Importance.read(args.imatrix) if args.imatrix else None
                 model = qwen4_exp.build_model(
                     base,
                     subset=qwen4_exp.SUBSETS[args.subset] if args.subset else None,
                     resource_overrides=overrides,
                     mtp=mtp,
                     vision=mmproj,
+                    mixed_experts=policy,
                 )
                 # The volume id ties the separately placed n-gram volume to this artifact. A model
                 # without a PLE layer has no n-gram table and so no volume.
@@ -299,6 +342,7 @@ def main(argv=None):
                     "base": {"paths": [str(file.path) for file in base.files]},
                     **({"mtp": {"paths": [str(file.path) for file in mtp.files]}} if mtp is not None else {}),
                     **({"vision": {"paths": [str(file.path) for file in mmproj.files]}} if mmproj is not None else {}),
+                    **({"ngram_table": {"paths": [str(args.ple_gguf)]}} if args.ple_gguf else {}),
                 }
                 if gguf
                 else sources.provenance()

@@ -1,8 +1,9 @@
 """Strict GGUF v3 reader: metadata, tensor regions, split files and bounded range reads.
 
 Only the tensor types the converter can store exactly are admitted: F32, F16 and BF16 as direct
-values, and the GGML block formats registered in ``tools.artifact.formats``. Any other type is
-rejected rather than guessed. Files are read with positional reads of at most ``READ_CHUNK_BYTES``;
+values, and the GGML block formats registered in ``tools.artifact.formats``, plus the source-only
+types of ``ggml_source`` (Q4_0, Q5_0, Q5_1), which are decoded or re-encoded but never stored. Any
+other type is rejected rather than guessed. Files are read with positional reads of at most ``READ_CHUNK_BYTES``;
 nothing is memory-mapped, so a 30 GB shard costs no address space or page-cache pinning.
 """
 
@@ -19,7 +20,7 @@ from typing import Iterator
 import numpy as np
 import torch
 
-from tools.artifact.codecs.ggml_blocks import decode_blocks
+from . import ggml_source
 from tools.artifact.file_io import open_read, pread
 from tools.artifact.formats import GGML_BLOCK_FORMATS
 from .logical import EncodedRows, LogicalSource
@@ -65,6 +66,13 @@ GGML_TYPES = {
             spec.name,
         )
         for spec in GGML_BLOCK_FORMATS.values()
+    },
+    # Read and decoded only: no artifact format holds these blocks (ggml_source).
+    **{
+        item.ggml_type: GgmlType(
+            item.ggml_type, item.name.removeprefix("ggml_").upper(), item.block_elems, item.block_bytes, item.name
+        )
+        for item in ggml_source.SOURCE_TYPES.values()
     },
 }
 
@@ -361,6 +369,16 @@ class GgufModel:
             os.close(fd)
         self._fds.clear()
 
+    def replace_tensor(self, tensor: GgufTensor) -> GgufTensor:
+        """Read the tensor of this name from *tensor*'s file instead (a local file of equal shape); returns the old one."""
+        old = self.tensor(tensor.name)
+        if tensor.ne != old.ne:
+            raise GgufError(f"{tensor.path}: {tensor.name} has dimensions {tensor.ne}, the model's {old.ne}")
+        if not isinstance(tensor.path, Path):  # a URL source stays a string
+            raise GgufError(f"{tensor.path}: a replacement tensor must be a local file")
+        self.tensors[tensor.name] = tensor
+        return old
+
     def tensor(self, name: str) -> GgufTensor:
         try:
             return self.tensors[name]
@@ -416,7 +434,7 @@ class GgufModel:
             return torch.frombuffer(bytearray(raw), dtype=kind.dtype)
         first, last = begin // kind.block_elems, -(-end // kind.block_elems)
         raw = self.read_range(tensor, first * kind.block_bytes, last * kind.block_bytes)
-        values = decode_blocks(kind.format, raw)
+        values = ggml_source.decode(kind.format, raw)
         low = begin - first * kind.block_elems
         return torch.from_numpy(values[low : low + end - begin].copy())
 

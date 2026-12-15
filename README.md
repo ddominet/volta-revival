@@ -221,6 +221,37 @@ Put the checkpoint folder (`NINFER_CONTEXT_DIR`) on an NVMe drive and run TRIM o
 shows it). The server creates and deletes a 64 GiB file at every start, and a drive that is not told
 the space is free, a QLC drive above all, gets much slower.
 
+### Other Qwen4-35B-A3B GGUFs
+
+The converter also takes Qwen4-35B-A3B GGUFs that mix GGML types the server has no kernel for, such as nokeepai's
+[Qwen4-35B-A3B-Unbound](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-GGUF) builds. Three things differ:
+
+- **Q4_0 MTP drafter.** Q4_0 values fit Q8_0 without change, so the drafter's experts become Q8_0 records exactly and
+  its other matrices are rounded once to BF16, like every drafter. `--mtp-gguf` can also replace the file's drafter
+  with a separate NextN drafter GGUF, such as nokeepai's `MTP/mtp-Qwen4-35B-A3B-Unbound-Q8_0.gguf`.
+- **Mixed expert types.** Layers where gate and up experts have different types (such as Q5_K gate with Q8_0 up and
+  down in the first ten layers of Q5_K_M) are re-encoded as Q8_0 by default, adding about 0.6% relative RMS error to
+  the Q5_K gate rows and about 1.9 GB to the Q5_K_M file. `--mixed-experts dominant` instead re-encodes them to the model's
+  most common expert types with llama.cpp's quantizers (`--ggml-base` path to `libggml-base`, optional `--imatrix`);
+  `--mixed-experts refuse` stops with an error.
+- **Q4_0, Q5_0 or Q5_1 n-gram table.** The server reads it only as Q8_0 or IQ4_NL, so it is written as Q8_0 (exact
+  for Q4_0 and Q5_0, nearly exact for Q5_1). `--ple-gguf FILE` reads the table from another GGUF instead, such as
+  nokeepai's `engram/Qwen4-35B-A3B-Unbound-engram-Q8_0.gguf_file`.
+
+```bash
+python3 -m tools.convert --recipe qwen4_exp_gguf --name Qwen4-35B-A3B-Unbound --device cpu \
+    --model models/gguf/Q5_K_M/Qwen4-35B-A3B-Unbound-Q5_K_M-00001-of-00002.gguf \
+    --mtp-gguf models/gguf/MTP/mtp-Qwen4-35B-A3B-Unbound-Q8_0.gguf \
+    --out models/qwen4_35b_a3b_unbound_q5_k_m.ninfer \
+    --ngram-out models/qwen4_35b_a3b_unbound_q5_k_m.ngram
+```
+
+On one V100 with `two-sessions` (24-prompt decode set, 256 tokens each), Unbound 1.4 Q5_K_M gets 65.1% MTP draft
+acceptance and 187 tok/s mean decode with the file's own Q4_0 drafter, and 65.7% and 189 tok/s with nokeepai's
+separate Q8_0 drafter. If the drafter's Q4_0 values are decoded wrongly (for example with the 4-bit halves of
+each byte interleaved: Q4_0 keeps a block's first 16 values in the low halves and the last 16 in the high halves), acceptance drops to 0% and decode to 81 tok/s while answers still look right, so
+acceptance near zero points at the conversion, not the model.
+
 ### Profiles
 
 All profiles use the same binary and model file; they differ only in how the 32 GB are partitioned.

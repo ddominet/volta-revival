@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 import torch
 
-from tools.artifact.codecs.ggml_blocks import decode_blocks
+from tools.convert.sources import ggml_source
 from tools.convert.sources.gguf import (
     GGML_TYPES,
     GgufError,
@@ -68,7 +68,7 @@ def test_reader_round_trips_metadata_and_every_tensor_type(tmp_path, alignment):
             values = tensor_source(model, name).values()
             kind = GGML_TYPES[type_id]
             if kind.dtype is None:
-                expected = torch.from_numpy(decode_blocks(kind.format, data))
+                expected = torch.from_numpy(ggml_source.decode(kind.format, data))
                 rows = tensor_source(model, name).read_encoded(1, 3)
                 assert rows.format == kind.format and rows.scales.numel() == 0
                 assert rows.codes.numpy().tobytes() == data[tensor.row_bytes :]

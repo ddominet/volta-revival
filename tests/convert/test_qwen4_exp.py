@@ -227,11 +227,11 @@ def test_narrowing_is_exact_or_refused():
          "no expert record format holds ggml_iq2_s gate/up with ggml_q8_0 down"),
     ],
 )
-def test_expert_types_must_form_a_record_format(tmp_path, suffix, kind, ne, message):
+def test_expert_types_must_form_a_record_format_when_mixing_is_refused(tmp_path, suffix, kind, ne, message):
     name = "blk.0." + suffix
     path = fixture.write(tmp_path / "t.gguf", drop=(name,), extra=((name, kind, ne),))
     with GgufModel(path) as gguf, pytest.raises(GgufError, match=message):
-        qwen4_exp.build_model(gguf)
+        qwen4_exp.build_model(gguf, mixed_experts=qwen4_exp.MixedExperts("refuse"))
 
 
 def _record_gguf(tmp_path):
@@ -349,7 +349,7 @@ def test_unregistered_record_pair_is_refused(tmp_path):
     path = fixture.write(tmp_path / "t.gguf", experts=experts)
     message = "layer 0: no expert record format holds ggml_iq4_xs gate/up with ggml_q2_0 down"
     with GgufModel(path) as gguf, pytest.raises(GgufError, match=message):
-        qwen4_exp.build_model(gguf)
+        qwen4_exp.build_model(gguf, mixed_experts=qwen4_exp.MixedExperts("refuse"))
 
 
 def test_iq3_pack_dense_formats_are_copied(tmp_path):

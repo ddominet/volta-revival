@@ -45,7 +45,8 @@ Export conventions of the GGUF (evidence in docs/maintainer/flash-next-plan.md):
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from collections import Counter
+from dataclasses import dataclass, field, replace
 import json
 import math
 from pathlib import Path
@@ -56,12 +57,13 @@ import torch
 
 from tools.artifact import ngram_volume
 from tools.artifact.codecs.ggml_blocks import pack_expert_records
-from tools.artifact.formats import GGML_REC_Q2_0_Q2_0, ggml_record_format
+from tools.artifact.formats import GGML_REC_Q2_0_Q2_0, GGML_REC_Q8_0_Q8_0, get_format, ggml_record_format
 from tools.artifact.layouts import GGML_EXPERT_RECORD_V1, ggml_expert_record_geometry
 
 from .methods import PrepareRequest, PreparedMethod
 from .model import Model, Parameter
 from .resources import token_domain
+from .sources import ggml_source
 from .sources.gguf import GgufError, GgufModel, tensor_source
 from .sources.logical import EncodedRows, LogicalSource, array_source
 
@@ -683,7 +685,7 @@ def expert_bank(layer: int) -> str:
     return f"text/layers/{layer}/moe/experts"
 
 
-def name_map(gguf: GgufModel, config: dict) -> list[TensorMapping]:
+def name_map(gguf: GgufModel, config: dict, policy: MixedExperts | None = None) -> list[TensorMapping]:
     """Map every GGUF tensor; reject unknown, missing or misplaced tensors."""
     layers = config["num_hidden_layers"]
     expected: dict[int, set[str]] = {}
@@ -736,11 +738,11 @@ def name_map(gguf: GgufModel, config: dict) -> list[TensorMapping]:
         missing = expected[layer] - found[layer]
         if missing:
             raise GgufError(f"layer {layer} is missing {sorted(missing)}")
-    _check_shapes(gguf, config)
+    _check_shapes(gguf, config, policy)
     return result
 
 
-def _check_shapes(gguf: GgufModel, config: dict) -> None:
+def _check_shapes(gguf: GgufModel, config: dict, policy: MixedExperts | None = None) -> None:
     h, vocab = config["hidden_size"], config["vocab_size"]
     qkv = 2 * config["linear_num_key_heads"] * config["linear_key_head_dim"]
     vg = config["linear_num_value_heads"] * config["linear_value_head_dim"]
@@ -817,7 +819,7 @@ def _check_shapes(gguf: GgufModel, config: dict) -> None:
             raise GgufError(f"{name}: shape {gguf.tensor(name).shape}, expected {shape}")
     if ffn_kind(config) == "moe":
         for layer in range(config["num_hidden_layers"]):
-            _record_format(gguf, layer)
+            _record_plan(gguf, layer, policy)
     _check_formats(gguf, config["num_hidden_layers"])
 
 
@@ -884,19 +886,164 @@ def iq4_nl_as_q8_0(source: LogicalSource) -> LogicalSource:
     return LogicalSource(source.shape, source.label, source.read_values, encoded)
 
 
-def _record_format(gguf: GgufModel, layer: int) -> str:
-    """The expert record format of a layer: gate and up share one GGML type, down has its own."""
+MIXED_EXPERT_MODES = ("q8_0", "dominant", "refuse")
+
+
+@dataclass
+class MixedExperts:
+    """How to store a layer whose expert types form no engine record.
+
+    A record holds one GGML type for gate and up and one for down, from a closed set of pairs
+    (``GGML_RECORD_FORMATS``). Some GGUFs pick a type per tensor (nokeepai's Qwen4-35B-A3B-Unbound
+    K-quants: Q5_K gate with Q8_0 up and down in the first ten layers). Such a layer is re-encoded:
+
+    * ``q8_0``: every part that is not Q8_0 becomes Q8_0 (``ggml_source.as_q8_0``); nearly exact,
+      the layer grows to Q8_0's size.
+    * ``dominant``: every part that differs becomes the type of the model's most common record
+      (``dominant``, e.g. Q6_K gate/up and down), encoded by llama.cpp's own quantizers (``ggml``, a
+      ``requant_experts.Ggml``), weighted by an importance matrix when ``importance`` is given.
+    * ``refuse``: the conversion stops, naming the layer.
+
+    Parts whose values Q8_0 holds exactly (Q4_0, Q5_0, IQ4_NL: the NextN drafter of those builds) are
+    always re-encoded exactly as Q8_0, whatever the mode.
+    """
+
+    mode: str = "q8_0"
+    ggml: object = None
+    importance: object = None
+    dominant: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.mode not in MIXED_EXPERT_MODES:
+            raise ValueError(f"mixed experts mode {self.mode!r} is not one of {MIXED_EXPERT_MODES}")
+        if self.mode == "dominant" and self.ggml is None:
+            raise ValueError("re-encoding experts to the dominant record needs llama.cpp's ggml-base library")
+
+
+_EXPERT_PARTS = ("gate", "up", "down")
+
+
+@dataclass
+class RecordPlan:
+    """How a layer's three expert tensors become records of ``format``: each part as is or re-encoded."""
+
+    format: str
+    block: int
+    sources: tuple[str, str, str]  # GGUF types of gate, up, down
+    targets: tuple[str, str, str]  # the record's types of gate, up, down
+    method: str  # "native" (blocks copied), "exact" (exact Q8_0), "q8_0" or "dominant"
+    policy: MixedExperts | None = None
+    errors: dict = field(default_factory=dict)  # part -> ggml_source.ErrorStats
+
+    @property
+    def recoded(self) -> bool:
+        return self.sources != self.targets
+
+    def describe(self) -> str:
+        names = lambda types: "/".join(t.removeprefix("ggml_").upper() for t in types)
+        return f"layer {self.block} experts {names(self.sources)} (gate/up/down) stored as {names(self.targets)}"
+
+    def recode(self, part: int, first: int, block: np.ndarray) -> np.ndarray:
+        """Experts ``first..`` rows of one part, ``[count, rows, source row bytes]``, as the record's type."""
+        source, target = self.sources[part], self.targets[part]
+        if source == target:
+            return block
+        count, rows, _ = block.shape
+        flat = np.ascontiguousarray(block).reshape(count * rows, -1)
+        exact = target == "ggml_q8_0" and source in ggml_source.EXACT_AS_Q8_0
+        if target == "ggml_q8_0":
+            out = ggml_source.as_q8_0(source, flat).reshape(count, rows, -1)
+        else:
+            values = ggml_source.decode(source, flat).reshape(count, rows, -1)
+            importance = self.policy.importance
+            out = np.stack([
+                self.policy.ggml.quantize(
+                    target, values[i],
+                    None if importance is None
+                    else importance.expert(self.block, _EXPERT_PARTS[part], first + i, values.shape[2]),
+                )
+                for i in range(count)
+            ])
+        if not exact:
+            stats = self.errors.setdefault(_EXPERT_PARTS[part], ggml_source.ErrorStats())
+            stats.add(ggml_source.decode(source, flat), ggml_source.decode(target, out.reshape(-1)))
+        return out
+
+    def report(self) -> str:
+        if self.method == "exact":
+            return f"{self.describe()}: exact (Q8_0 holds every value)"
+        detail = "; ".join(f"{part} {stats.describe()}" for part, stats in self.errors.items())
+        return f"{self.describe()}: re-encoded ({self.method}): {detail}"
+
+
+def _expert_types(gguf: GgufModel, layer: int) -> tuple[str, str, str]:
     p = f"blk.{layer}."
-    gate, up, down = (
-        gguf.tensor(p + suffix).type.format
-        for suffix in ("ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight")
-    )
+    return tuple(gguf.tensor(p + f"ffn_{part}_exps.weight").type.format for part in _EXPERT_PARTS)
+
+
+def _native_record(types: tuple[str, str, str]) -> str | None:
+    gate, up, down = types
     if gate != up:
-        raise GgufError(f"layer {layer}: gate experts are {gate} but up experts {up}")
+        return None
     try:
         return ggml_record_format(gate, down).name
-    except ValueError as error:
-        raise GgufError(f"layer {layer}: {error}") from None
+    except ValueError:
+        return None
+
+
+# The types llama.cpp's quantizers encode without further setup (requant_experts.ENCODABLE).
+_ENCODABLE = frozenset({"ggml_q4_k", "ggml_q5_k", "ggml_q6_k", "ggml_q8_0"})
+
+
+def dominant_record(gguf: GgufModel, layers: int) -> str | None:
+    """The record most text layers already form among those of encodable types (ties: the lower layer's)."""
+    natives = [_native_record(_expert_types(gguf, layer)) for layer in range(layers)]
+    counts = Counter(
+        name for name in natives
+        if name is not None and {get_format(name).gate_up.name, get_format(name).down.name} <= _ENCODABLE
+    )
+    return counts.most_common(1)[0][0] if counts else None
+
+
+def _record_plan(gguf: GgufModel, layer: int, policy: MixedExperts | None = None) -> RecordPlan:
+    """The expert records of a layer: its GGML blocks as they are when they form a record, else re-encoded."""
+    types = _expert_types(gguf, layer)
+    native = _native_record(types)
+    if native is not None:
+        return RecordPlan(native, layer, types, types, "native")
+    gate, up, down = types
+    if all(t in ggml_source.EXACT_AS_Q8_0 for t in types):
+        return RecordPlan(GGML_REC_Q8_0_Q8_0.name, layer, types, ("ggml_q8_0",) * 3, "exact")
+    policy = policy or MixedExperts()
+    if policy.mode == "refuse":
+        if gate != up:
+            raise GgufError(f"layer {layer}: gate experts are {gate} but up experts {up}")
+        try:
+            ggml_record_format(gate, down)
+        except ValueError as error:
+            raise GgufError(f"layer {layer}: {error}") from None
+    for t in types:
+        try:
+            ggml_source.block_spec(t)
+        except ValueError:
+            raise GgufError(f"layer {layer}: {t} experts cannot be decoded") from None
+    if policy.mode == "q8_0":
+        return RecordPlan(GGML_REC_Q8_0_Q8_0.name, layer, types, ("ggml_q8_0",) * 3, "q8_0", policy)
+    if policy.dominant is None:
+        raise GgufError(
+            f"layer {layer}: no layer forms a record of Q4_K, Q5_K, Q6_K or Q8_0 to re-encode {types} to; "
+            "use --mixed-experts q8_0"
+        )
+    record = get_format(policy.dominant)
+    targets = (record.gate_up.name, record.gate_up.name, record.down.name)
+    if targets[0] == "ggml_q8_0" and targets[2] == "ggml_q8_0":
+        return RecordPlan(record.name, layer, types, targets, "q8_0", policy)
+    return RecordPlan(record.name, layer, types, targets, "dominant", policy)
+
+
+def _record_format(gguf: GgufModel, layer: int, policy: MixedExperts | None = None) -> str:
+    """The expert record format of a layer (see ``_record_plan``)."""
+    return _record_plan(gguf, layer, policy).format
 
 
 def tokenizer_resources(metadata: Mapping, config: dict) -> dict[str, bytes]:
@@ -1089,19 +1236,26 @@ def build_model(
     resource_overrides: Mapping[str, str | Path] | None = None,
     mtp: GgufModel | None = None,
     vision: GgufModel | None = None,
+    mixed_experts: MixedExperts | None = None,
 ) -> Model:
     """The logical model of a qwen4exp GGUF; bind its n-gram volume before converting it.
 
-    *mtp* is the MTP drafter's GGUF (Strata's ``mtp-q2_0.gguf``); it adds the ``mtp`` component
-    (:func:`add_mtp`). *vision* is the vision tower's ``mmproj`` GGUF; it adds the ``vision``
-    component (:func:`add_vision`).
+    *mtp* is the MTP drafter's GGUF: Strata's ``mtp-q2_0.gguf`` (architecture ``qwen4exp-mtp``,
+    :func:`add_mtp`) or a NextN GGUF holding the drafter block after the text layers (architecture
+    ``qwen4exp``, such as nokeepai's ``mtp-*-Q8_0.gguf``, :func:`add_nextn_mtp`); it replaces the
+    model GGUF's own NextN block. *vision* is the vision tower's ``mmproj`` GGUF; it adds the
+    ``vision`` component (:func:`add_vision`). *mixed_experts* says how a layer whose expert types
+    form no record is stored (:class:`MixedExperts`; default: re-encoded as Q8_0).
     """
     split_merged_tensors(gguf)
     if mtp is not None:
         split_merged_tensors(mtp)
     table = gguf.tensors.get(PLE_TABLE)
     config = text_config(gguf.metadata, table.rows if table is not None else None)
-    mappings = name_map(gguf, config)
+    policy = mixed_experts or MixedExperts()
+    if policy.mode == "dominant" and policy.dominant is None and ffn_kind(config) == "moe":
+        policy.dominant = dominant_record(gguf, config["num_hidden_layers"])
+    mappings = name_map(gguf, config, policy)
     resources = tokenizer_resources(gguf.metadata, config)
     for role, path in (resource_overrides or {}).items():
         if role not in resources:
@@ -1127,6 +1281,11 @@ def build_model(
     if has_ple(config):
         table = ngram_geometry(gguf, subset)
         config["ngram_table"] = {**table.config(bytes(ngram_volume.VOLUME_ID_BYTES)), "volume_id": None}
+        stored = gguf.tensor(PLE_TABLE).type.format
+        if stored != table.format:
+            how = "exactly" if stored in ggml_source.EXACT_AS_Q8_0 else "nearly exactly (Q8_0 rounding)"
+            print(f"n-gram table: {stored.removeprefix('ggml_').upper()} rows are written to the volume as "
+                  f"{table.format.removeprefix('ggml_').upper()}, {how}", flush=True)
     references = {role: f"resource/text/{role}" for role in resources}
     model = Model(
         {"text": {"config": config, "resources": references}},
@@ -1202,12 +1361,16 @@ def build_model(
         gate, up, down = parts["gate"], parts["up"], parts["down"]
         experts, intermediate, hidden = gate.shape
         layer = int(name.split("/")[2])
+        plan = _record_plan(gguf, layer, policy)
+        if plan.recoded:
+            print(f"{plan.describe()}: no engine record holds these types; re-encoded ({plan.method})", flush=True)
         source = ExpertRecordSource(
             (experts, hidden, intermediate),
             f"{gate.gguf}|{up.gguf}|{down.gguf}",
             gguf,
             (gate.gguf, up.gguf, down.gguf),
-            _record_format(gguf, layer),
+            plan.format,
+            plan=plan if plan.recoded else None,
         )
         model.add(
             Parameter(name, source.shape, source, inputs=gate.inputs, direct_format=source.format)
@@ -1215,14 +1378,44 @@ def build_model(
     if mtp is not None:
         if subset is not None:
             raise ValueError("a development subset takes no MTP drafter")
-        add_mtp(model, mtp)
+        if mtp.metadata.get("general.architecture") == ARCHITECTURE:
+            _check_nextn_gguf(gguf, mtp, config)
+            add_nextn_mtp(model, mtp, policy)
+        else:
+            add_mtp(model, mtp)
     elif nextn_layers(gguf.metadata) and subset is None:
-        add_nextn_mtp(model, gguf)
+        add_nextn_mtp(model, gguf, policy)
     if vision is not None:
         if subset is not None:
             raise ValueError("a development subset takes no vision tower")
         add_vision(model, vision)
     return model
+
+
+# The metadata a NextN drafter GGUF must share with the model GGUF it drafts for.
+_NEXTN_SHARED_KEYS = (
+    "embedding_length", "attention.head_count", "attention.head_count_kv", "attention.key_length",
+    "attention.value_length", "expert_count", "expert_used_count", "expert_feed_forward_length",
+    "expert_shared_feed_forward_length", "hyper_connection.count", "hyper_connection.low_rank",
+    "attention.indexer.head_count", "attention.indexer.key_length", "rope.freq_base",
+)
+
+
+def _check_nextn_gguf(gguf: GgufModel, mtp: GgufModel, config: Mapping) -> None:
+    """A separate NextN GGUF (``--mtp-gguf``) must describe the same model and hold one drafter block."""
+    if nextn_layers(mtp.metadata) != 1:
+        raise GgufError(f"{mtp.path}: a NextN drafter GGUF has {_KEY}nextn_predict_layers 1")
+    if mtp.metadata.get(_KEY + "block_count") != config["num_hidden_layers"] + 1:
+        raise GgufError(
+            f"{mtp.path}: {_KEY}block_count is {mtp.metadata.get(_KEY + 'block_count')}, expected the "
+            f"{config['num_hidden_layers']} text layers + 1"
+        )
+    for key in _NEXTN_SHARED_KEYS:
+        if mtp.metadata.get(_KEY + key) != gguf.metadata.get(_KEY + key):
+            raise GgufError(
+                f"{mtp.path}: {_KEY}{key} is {mtp.metadata.get(_KEY + key)!r}, the model's "
+                f"{gguf.metadata.get(_KEY + key)!r}: not this model's drafter"
+            )
 
 
 # ---------------------------------------------------------------------------- MTP drafter
@@ -1497,7 +1690,7 @@ _NEXTN_SPECIAL = {
 }
 
 
-def add_nextn_mtp(model: Model, gguf: GgufModel) -> None:
+def add_nextn_mtp(model: Model, gguf: GgufModel, policy: MixedExperts | None = None) -> None:
     """Adds the MTP drafter (component ``mtp``) from the NextN block that follows the text layers.
 
     llama.cpp's export stores every norm as ``fl32(1 + gamma)`` (the text norms' convention), so the drafter's
@@ -1565,12 +1758,16 @@ def add_nextn_mtp(model: Model, gguf: GgufModel) -> None:
         model.packing_groups.append(group)
     gate = gguf.tensor(prefix + "ffn_gate_exps.weight")
     experts, intermediate, hidden = gate.shape
+    plan = _record_plan(gguf, layer, policy)
+    if plan.recoded:
+        print(f"MTP drafter: {plan.describe()} ({plan.method})", flush=True)
     source = ExpertRecordSource(
         (experts, hidden, intermediate),
         f"{prefix}ffn_*_exps",
         gguf,
         tuple(prefix + f"ffn_{p}_exps.weight" for p in ("gate", "up", "down")),
-        _record_format(gguf, layer),
+        plan.format,
+        plan=plan if plan.recoded else None,
     )
     add(MTP_EXPERTS, source.shape, source, ("mtp/layers/0/ffn_input",), source.format)
     if rounded:
@@ -1799,6 +1996,7 @@ class ExpertRecordSource:
     tensors: tuple[str, str, str]
     format: str
     fused_gate_up: bool = False
+    plan: RecordPlan | None = None  # the parts re-encoded on import (a layer whose types form no record)
     read_encoded: object = None
     weight_divisor: object = None
     input_divisor: object = None
@@ -1841,19 +2039,24 @@ def import_expert_records(request: PrepareRequest) -> PreparedMethod:
     ]
     # A fused gate/up tensor holds 2 * intermediate rows per expert.
     per_expert = [2 if source.fused_gate_up and i < 2 else 1 for i in range(3)]
-    for (tensor, rows, row_bytes), factor in zip(parts, per_expert):
-        if tensor.rows != g.experts * rows * factor or tensor.row_bytes != row_bytes:
+    plan = source.plan
+    for index, ((tensor, rows, row_bytes), factor) in enumerate(zip(parts, per_expert)):
+        stored = plan.targets[index] if plan is not None else tensor.type.format
+        if plan is not None and plan.sources[index] != tensor.type.format:
+            raise ValueError(f"{tensor.name}: {tensor.type.format}, the plan reads {plan.sources[index]}")
+        values, size = ggml_source.block_spec(stored)
+        if tensor.rows != g.experts * rows * factor or tensor.row_elems // values * size != row_bytes:
             raise ValueError(f"{tensor.name}: rows of {tensor.row_bytes} B differ from the record")
 
     def read(index: int, first: int, count: int) -> np.ndarray:
         tensor, rows, row_bytes = parts[index]
         factor = per_expert[index]
         block = source.gguf.read_rows(tensor, first * rows * factor, (first + count) * rows * factor)
-        block = block.reshape(count, rows * factor, row_bytes)
-        if factor == 1:
-            return block
-        # Expert e's gate rows are its first `rows` fused rows, its up rows the next `rows`.
-        return block[:, :rows] if index == 0 else block[:, rows:]
+        block = block.reshape(count, rows * factor, tensor.row_bytes)
+        if factor != 1:
+            # Expert e's gate rows are its first `rows` fused rows, its up rows the next `rows`.
+            block = block[:, :rows] if index == 0 else block[:, rows:]
+        return block if plan is None else plan.recode(index, first, block)
 
     def produce(output):
         for first in range(0, g.experts, _RECORD_CHUNK):
@@ -1861,6 +2064,8 @@ def import_expert_records(request: PrepareRequest) -> PreparedMethod:
             gate, up, down = (np.ascontiguousarray(read(i, first, count)) for i in range(3))
             records = pack_expert_records(target.format, target.shape, gate, up, down)
             output.write_bytes(first * g.record_stride, records.reshape(-1).data)
+        if plan is not None:
+            print(plan.report(), flush=True)
 
     return request.job(produce=produce)
 
@@ -1870,13 +2075,27 @@ def import_expert_records(request: PrepareRequest) -> PreparedMethod:
 _NGRAM_CHUNK_BYTES = 16 * 1024 * 1024
 
 
+# The row formats the engine reads an n-gram volume in (src/models/qwen4_exp/config.cpp). A table of
+# another type is written as Q8_0 rows (ggml_source.as_q8_0: exact for Q4_0 and Q5_0, nearly so else).
+NGRAM_ROW_FORMATS = ("ggml_iq4_nl", "ggml_q8_0")
+
+
+def ngram_row_format(stored: str) -> str:
+    """The volume's row format for a PLE table stored as *stored*."""
+    return stored if stored in NGRAM_ROW_FORMATS else "ggml_q8_0"
+
+
 def ngram_geometry(gguf: GgufModel, subset: Subset | None = None) -> ngram_volume.VolumeGeometry:
     """The n-gram volume of the GGUF's PLE table, or of a subset's first rows."""
     table = gguf.tensor(PLE_TABLE)
     rows = table.rows if subset is None else subset.ple_rows
     if not 0 < rows <= table.rows:
         raise GgufError(f"the n-gram volume takes 1 to {table.rows} rows, not {rows}")
-    return ngram_volume.geometry(table.type.format, rows, table.row_elems)
+    try:
+        ggml_source.block_spec(table.type.format)
+    except ValueError:
+        raise GgufError(f"{PLE_TABLE}: {table.type.name} rows cannot be decoded") from None
+    return ngram_volume.geometry(ngram_row_format(table.type.format), rows, table.row_elems)
 
 
 def _volume_geometry(gguf: GgufModel, model: Model) -> ngram_volume.VolumeGeometry:
@@ -1888,12 +2107,20 @@ def _volume_geometry(gguf: GgufModel, model: Model) -> ngram_volume.VolumeGeomet
     return g
 
 
+def _volume_rows(table, rows: np.ndarray) -> np.ndarray:
+    stored = table.type.format
+    return rows if ngram_row_format(stored) == stored else ggml_source.as_q8_0(stored, rows)
+
+
 def ngram_rows(gguf: GgufModel, rows: int) -> Iterator[np.ndarray]:
-    """The table's first *rows* GGUF rows, exactly, in chunks of about 16 MiB."""
+    """The table's first *rows* rows in the volume's row format, in chunks of about 16 MiB.
+
+    Rows of an engine row format are the GGUF's bytes; any other type is re-encoded as Q8_0.
+    """
     table = gguf.tensor(PLE_TABLE)
     step = max(1, _NGRAM_CHUNK_BYTES // table.row_bytes)
     for begin in range(0, rows, step):
-        yield gguf.read_rows(table, begin, min(rows, begin + step))
+        yield _volume_rows(table, gguf.read_rows(table, begin, min(rows, begin + step)))
 
 
 def bind_ngram_volume(model: Model, volume_id: bytes) -> None:
@@ -1928,6 +2155,6 @@ def read_ngram_volume_id(gguf: GgufModel, model: Model, path: str | Path) -> byt
     table = gguf.tensor(PLE_TABLE)
 
     def source_row(row: int) -> bytes:
-        return gguf.read_range(table, row * table.row_bytes, (row + 1) * table.row_bytes)
+        return _volume_rows(table, gguf.read_rows(table, row, row + 1)).tobytes()
 
     return ngram_volume.check_reuse(path, g, source_row)
