@@ -102,8 +102,23 @@ def _decode_source(name: str, b: np.ndarray) -> np.ndarray:
     raise ValueError(f"{name} is not a source-only GGML type")
 
 
+# Direct word types read as rows of raw bytes (a BF16 or F32 tensor of a GGUF exported with --outtype bf16, such as
+# a ModelOpt NVFP4 checkpoint's unquantized parts): one value per "block". F16 is not listed: the GGUF reader names
+# F16 tensors "fp32" (they widen exactly), so their bytes could not be told apart here.
+DIRECT_TYPES = {"bf16": 2, "fp32": 4}
+
+
+def _decode_direct(name: str, raw: np.ndarray) -> np.ndarray:
+    if name == "bf16":
+        words = raw.reshape(-1).view(np.uint16).astype(np.uint32) << 16
+        return words.view(_F32)
+    return raw.reshape(-1).view(_F32).copy()
+
+
 def block_spec(name: str) -> tuple[int, int]:
-    """(values, bytes) of one block of a readable GGML type."""
+    """(values, bytes) of one block of a readable GGML type (a direct word type: one value)."""
+    if name in DIRECT_TYPES:
+        return 1, DIRECT_TYPES[name]
     if name in SOURCE_TYPES:
         item = SOURCE_TYPES[name]
         return item.block_elems, item.block_bytes
@@ -115,6 +130,12 @@ def block_spec(name: str) -> tuple[int, int]:
 
 def decode(name: str, data: bytes | bytearray | memoryview | np.ndarray) -> np.ndarray:
     """Whole blocks of any readable GGML type to one flat FP32 array, exactly as ggml decodes them."""
+    if name in DIRECT_TYPES:
+        raw = data.reshape(-1) if isinstance(data, np.ndarray) else np.frombuffer(data, dtype=np.uint8)
+        raw = np.ascontiguousarray(raw, dtype=np.uint8)
+        if raw.size % DIRECT_TYPES[name]:
+            raise ValueError(f"{name}: {raw.size} bytes is not a whole number of words")
+        return _decode_direct(name, raw)
     if name not in SOURCE_TYPES:
         return decode_blocks(name, data)
     raw = data.reshape(-1) if isinstance(data, np.ndarray) else np.frombuffer(data, dtype=np.uint8)

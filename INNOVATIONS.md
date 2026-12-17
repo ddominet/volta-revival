@@ -165,3 +165,38 @@ These optimisations preserve model output within rounding, enforced by the check
     unchanged, while a 30K prompt after long ones drops from 6.2-6.3 to 4.2-4.3 s, two 30K prompts at
     once decode at 80 and 80 tok/s instead of 35 and 65-66, and decode at 500K context rises from
     58 and 84 to 101 tok/s.
+
+## NVFP4 experts and sessions decoded together (0.24.0-v100-qwen4.6)
+
+39. **NVFP4 routed experts without requantisation.** The server loads NVIDIA's NVFP4 checkpoint
+    (`nvidia/Qwen4-35B-A3B-NVFP4`, made with ModelOpt) via a llama.cpp GGUF export. The 256 routed
+    experts per layer keep NVIDIA's NVFP4 values as they are: 4-bit E2M1 values, one FP8 (E4M3)
+    scale per 16 weights and one FP32 scale per matrix. Other weights (BF16 in the checkpoint) are
+    stored as Q8_0, as in the Q6 file. The converted file is 22.5 GB against 30.8 GB for UD-Q6_K_XL,
+    leaving more VRAM for the attention cache: at 500K context NVFP4 decodes the 8-prompt set at
+    159 vs 63 tok/s on Q6, and in one session a 1,048,576-token KV cache fits beside all 10,239
+    routed expert frames (939,019-token prompt in 200.0 s at 4,695 tok/s, then 93 tok/s decode).
+40. **NVFP4 kernels on Volta and CPU.** Volta has no FP4 tensor cores. Single-token decode uses
+    integer dot-product kernels on the 4-bit values (24-prompt decode set: 212.7 tok/s mean vs 201.5
+    on Q6; edited file: 623.2-623.7 vs 571.5-571.6 tok/s). Prompt processing decodes the 4-bit values to FP16 in
+    registers and multiplies on the FP16 tensor cores using the same role-split 128 x 128 tile
+    design as Q6_K (separate warps decode and multiply). An expert layer over 4,096 tokens takes
+    5.1 ms, matching Q6_K (5.2 ms) and down from 11.4 ms in the first NVFP4 kernel. Experts served
+    from RAM by the CPU have scalar and AVX2 NVFP4 paths whose results are bit-identical to the GPU.
+41. **Base model's MTP drafter (`--mtp-gguf`).** NVIDIA's NVFP4 checkpoint ships its own MTP
+    drafter, which predicts worse at depth so drafts stop earlier. Conversion instead takes the base
+    model's drafter from Unsloth's Q8_0 GGUF. Output is identical because every drafted token is
+    verified; code decoding rose from 192 to 230 tok/s.
+42. **Batched attention for multi-session decode.** When several sessions decode in one pass, each
+    attention step (cache append, block pooling, block selection and attention) runs as one launch
+    for all sessions instead of one per session. Exact: same text as before.
+43. **Batched verification (`--mtp-rows-verify`).** Decoding sessions verify their drafted tokens
+    in the same pass, with attention batched as above, verifying up to 16 positions per pass with up
+    to 3 drafted tokens per session for up to 4 decoding sessions. Exact. `deploy/v100-qwen4/serve.sh`
+    now passes `--mtp-rows-verify` on `two-sessions`, `four-sessions` and `eight-sessions`. Before,
+    sessions stopped drafting while other sessions were decoding.
+44. **Batched drafter.** The drafter runs one step for all active sessions at once, captured as one
+    CUDA graph per (sessions, steps), cutting a 4-session round from 35.4 to 30.9 ms. Exact. Together
+    with batched attention and verification, total concurrent decode speed rose across every profile:
+    on NVFP4, 2 x 30K went from 170 to 268 tok/s (Q6: 164 to 251), 4 x 30K from 241 to 366 (Q6: 215
+    to 296), and 8 x 30K from 340 to 428 (Q6: 272 to 324).

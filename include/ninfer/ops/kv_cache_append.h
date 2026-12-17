@@ -99,6 +99,20 @@ void kv_cache_append(const Tensor& k, const Tensor& v, const Tensor& positions,
                      PagedKVLayerView cache, cudaStream_t stream);
 
 /**
+ * Append W D256 columns to each of B sequences of one shared paged pool (multi-row decode and
+ * batched verification).
+ *
+ * k/v are contiguous BF16 [256, Hkv, W, B] (Hkv 2 or 4), positions contiguous device I32 [W B] and
+ * table_rows contiguous device I32 [B]: row b's column j is stored at logical position
+ * positions[b W] + j (row b's W positions are consecutive) through table column table_rows[b] of
+ * cache.block_tables (I32 [pages, sequences]). Each row's stored codes and scales are those of a
+ * W-column kv_cache_append through that row's table.
+ * Rows address pairwise distinct sequences.
+ */
+void kv_cache_append_rows(const Tensor& k, const Tensor& v, const Tensor& positions,
+                          const Tensor& table_rows, PagedKVBatchLayerView cache, cudaStream_t stream);
+
+/**
  * Append device-selected BF16 prefixes to batched paged growing-cache storage.
  *
  * k/v are contiguous BF16 [128,8,T,B], positions is contiguous device I32 [T,B], and counts and

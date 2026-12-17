@@ -7,11 +7,15 @@
 | `kubernetes.example.yaml` | a Deployment, Service and Secret around `serve.sh`, with a guard for nodes that have other GPUs |
 
 ```bash
-NINFER_MODEL=/srv/ninfer/models/qwen4_35b_a3b_ud_q6_k_xl.ninfer \
-NINFER_NGRAM_VOLUME=/srv/ninfer/models/qwen4_35b_a3b_ud_q6_k_xl.ngram \
+NINFER_MODEL=/srv/ninfer/models/qwen4_35b_a3b_nvfp4.ninfer \
+NINFER_NGRAM_VOLUME=/srv/ninfer/models/qwen4_35b_a3b_nvfp4.ngram \
 NINFER_CONTEXT_DIR=/srv/ninfer/context \
 ./serve.sh two-sessions
 ```
+
+`NINFER_MODEL` and `NINFER_NGRAM_VOLUME` accept either the NVFP4 (`qwen4_35b_a3b_nvfp4.*`) or UD-Q6_K_XL
+(`qwen4_35b_a3b_ud_q6_k_xl.*`) model files. `two-sessions`, `four-sessions` and `eight-sessions` pass
+`--mtp-rows-verify` to decode their sessions together.
 
 | Profile | Sessions x context per session | N-gram copy drafts |
 |---|---|---|
@@ -24,8 +28,9 @@ NINFER_CONTEXT_DIR=/srv/ninfer/context \
 would listen beyond the loopback address without `NINFER_API_KEY`, or when the process could be swapped out and
 no no-swap scope is available. Its header lists every variable.
 
-**Images and video.** Build the model file with the vision tower (LLM_SETUP.md, step 3c), point
-`NINFER_MODEL` at it and set `NINFER_VISION=1`. Text speed is the same as without it.
+**Images and video.** Build the Q6 model file with the vision tower (LLM_SETUP.md, step 3c), point
+`NINFER_MODEL` at it and set `NINFER_VISION=1`. Text speed is the same as without it. No vision tower was
+tested with the NVFP4 file.
 
 **Disk.** Put `NINFER_CONTEXT_DIR` on an NVMe drive and run TRIM on it every hour. The server creates and
 deletes a 64 GiB scratch file at every start, and a drive that is never told the space is free (QLC drives

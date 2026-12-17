@@ -145,7 +145,7 @@ struct CpuExpertTeam::Impl {
                     hq_ptr[c] = hq.data() + column(j0, c) * intermediate;
                     hd_ptr[c] = hd.data() + column(j0, c) * h_groups;
                 }
-                detail::gate_up_unit(isa, geom, job.record, xa, job.ncols, u, hq_ptr, hd_ptr);
+                detail::gate_up_unit(isa, geom, job.record, xa, job.ncols, u, hq_ptr, hd_ptr, job.factors);
             }
         }
         barrier();
@@ -180,7 +180,8 @@ struct CpuExpertTeam::Impl {
                 for (int c = 0; c < job.ncols; ++c) {
                     ha[c] = {hq.data() + column(j0, c) * intermediate, hd.data() + column(j0, c) * h_groups};
                 }
-                detail::down_rows(isa, geom, job.record, ha, job.ncols, r0, r0 + detail::kDownRowsPerItem, job.y);
+                detail::down_rows(isa, geom, job.record, ha, job.ncols, r0, r0 + detail::kDownRowsPerItem, job.y,
+                                  job.factors);
             }
         }
     }
@@ -260,6 +261,9 @@ void CpuExpertTeam::run(std::span<const CpuExpertJob> jobs) {
             throw std::invalid_argument("CpuExpertTeam: a job's shape exceeds the team's");
         }
         detail::require_cpu_shape(t.geometry[j]);
+        if (detail::is_split_format(t.geometry[j].gate_up) != (job.factors != nullptr)) {
+            throw std::invalid_argument("CpuExpertTeam: NVFP4 jobs need the expert's factors, and only they take them");
+        }
     }
     t.groups.clear();
     t.groups.reserve(jobs.size());

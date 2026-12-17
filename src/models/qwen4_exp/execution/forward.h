@@ -217,6 +217,11 @@ struct MtpCall {
     // logits (ops::argmax_probability, whose ids equal the BF16 argmax the step otherwise runs).
     Tensor probs;
     const VisionInput* vision = nullptr; // when set: cells whose next token is an image token
+    // When set: a full step over T rows of the slotted state, one column each (a batched drafting
+    // step, Forward::mtp_rows_supported). Column t is row t's cell; row_slots I32 [T] holds each
+    // row's slot, block_start_rope is I32 [3, T] (3 words a row), `tail` is BF16 [Di, R - 1, slots]
+    // indexed by slot, and residual_out, drafts and probs have T columns.
+    Tensor row_slots;
     // Optional observation of a full step (reference checks): each set tensor receives a copy.
     struct Tap {
         Tensor fused;    // BF16 [S*H, 1]: the residual after the input fusion
@@ -244,6 +249,11 @@ struct MtpCall {
 // Rows of one call: the column-invariance bound of the dense Linears, MoE and QSA attention, and
 // the batched GDN update's domain.
 inline constexpr std::int32_t kMaxForwardRows = 8;
+// Columns of one batched verification round (B rows x W columns): the column-invariance bound of
+// QSA attention and selection (kQsaColumnInvariantTokens), the fused hyper-connection mix
+// (kHcMixFusedMaxColumns) and the narrow MoE route. A row's verification logits are those of its
+// own columns in a call of that width (as a single-row verification's are).
+inline constexpr std::int32_t kMaxVerifyColumns = 16;
 
 // Recurrent state of `slots` sequences, owned by the caller, zeroed before a slot's first prompt.
 struct ForwardRowsState {
@@ -318,8 +328,9 @@ struct ForwardRowsVerify {
 // columns are contiguous, at columns [b*W, (b+1)*W) of every per-column tensor below. Tensors are
 // device memory at addresses that may be captured in a CUDA graph.
 struct ForwardRowsVerifyBatch {
-    std::vector<std::int32_t> slots; // host: B distinct slots, B in [1, kMaxForwardRows / width]
+    std::vector<std::int32_t> slots; // host: B distinct slots, B <= kMaxForwardRows, B * width <= kMaxVerifyColumns
     Tensor slot_ids;                 // I32 [B]: the same slots
+    Tensor column_slots;             // when set: I32 [B*W], each column's row's slot (batched QSA)
     std::int32_t width = 0;          // W columns per row (the drafter's anchor plus its drafts)
     Tensor ids;                      // I32 [B*W]
     Tensor positions;                // I32 [B*W]: each row's own W consecutive KV positions
@@ -500,6 +511,9 @@ public:
     // Runs one call of the MTP drafter (requires its parameters and ForwardMtp). Uses the
     // workspace like a forward call (not between run_front and run_back).
     void run_mtp(const MtpCall& call);
+    // Whether a drafting step over `rows` rows of the slotted state can run batched (MtpCall::row_slots):
+    // the slotted drafter is bound and the QSA rows Ops serve the envelope.
+    [[nodiscard]] bool mtp_rows_supported(std::int32_t rows) const;
     // Workspace of a drafter call of up to `columns` cells (full steps run one), with
     // ForwardOptions::moe_precast_input as `moe_precast_input`.
     [[nodiscard]] static std::size_t mtp_workspace_bytes(const TextConfig& config, std::int32_t columns,

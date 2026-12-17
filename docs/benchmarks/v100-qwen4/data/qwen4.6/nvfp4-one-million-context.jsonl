@@ -1,0 +1,1 @@
+{"phase": "multi", "sessions": 1, "prompt_tokens": 1000000, "wall_s": 202.81, "prompt_n": [939019], "first_token_s": [200.02], "session_pp_tps": [4702.1], "session_decode_tps": [93.1], "total_pp_tps": 4694.6, "total_decode_tps": 93.1, "tags": 1, "vram_mib": 31882, "power_w": 49.61, "temp_c": 58}

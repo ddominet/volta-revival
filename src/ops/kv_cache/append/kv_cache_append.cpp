@@ -198,6 +198,38 @@ void kv_cache_append(const Tensor& k, const Tensor& v, const Tensor& positions,
     detail::kv_cache_append_launch(k, v, positions, cache, stream);
 }
 
+void kv_cache_append_rows(const Tensor& k, const Tensor& v, const Tensor& positions,
+                          const Tensor& table_rows, PagedKVBatchLayerView cache, cudaStream_t stream) {
+    constexpr const char* op = "kv_cache_append_rows";
+    if (k.dtype != DType::BF16 || v.dtype != DType::BF16 || positions.dtype != DType::I32 ||
+        table_rows.dtype != DType::I32 || cache.block_tables.dtype != DType::I32) {
+        throw std::invalid_argument("kv_cache_append_rows: k/v must be BF16, positions and tables I32");
+    }
+    const std::int32_t kv_heads = k.ne[1], width = k.ne[2], rows = k.ne[3];
+    if ((kv_heads != 4 && kv_heads != 2) || rows < 1 || width < 1) {
+        throw std::invalid_argument("kv_cache_append_rows: unsupported geometry");
+    }
+    require_shape(k, kFullHeadDim, kv_heads, width, rows, op, "k");
+    require_shape(v, kFullHeadDim, kv_heads, width, rows, op, "v");
+    require_contiguous_nonnull(k, op, "k");
+    require_contiguous_nonnull(v, op, "v");
+    require_contiguous_nonnull(positions, op, "positions");
+    require_contiguous_nonnull(table_rows, op, "table rows");
+    require_contiguous_nonnull(cache.block_tables, op, "block tables");
+    if (positions.numel() != width * rows || table_rows.numel() != rows) {
+        throw std::invalid_argument("kv_cache_append_rows: positions must be I32 [W B], table_rows I32 [B]");
+    }
+    // Validate the planes as a single-sequence view through the first table column.
+    PagedKVLayerView view{cache.k_pages, cache.v_pages, cache.k_scale_pages, cache.v_scale_pages,
+                          cache.block_tables.slice(1, 0, 1).view({cache.block_tables.ne[0]}),
+                          cache.head_dim, cache.num_kv_heads, cache.storage};
+    validate_full_cache(view, kv_heads);
+    if (cache.storage != KvCacheStorage::Int8Group64) {
+        throw std::invalid_argument("kv_cache_append_rows: only the Int8Group64 cache is registered");
+    }
+    detail::kv_cache_append_batch_launch(k, v, positions, Tensor{}, table_rows, cache, stream);
+}
+
 void kv_cache_append_prefix(const Tensor& k, const Tensor& v, const Tensor& positions,
                             const Tensor& counts, const Tensor& table_rows,
                             KVCacheAppendPrefixExecutionEnvelope envelope,

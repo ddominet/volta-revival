@@ -61,6 +61,20 @@ void qsa_pool_keys_launch(const Tensor& raw_keys, const Tensor& positions,
                           const Tensor& block_table, Tensor& tail, Tensor& pooled_pages,
                           cudaStream_t stream);
 
+// Several sequences, one column each: raw_keys BF16 [Di, B], positions I32 [B], block_start_rope
+// I32 [3, B], block_tables I32 [pages, slots], rows I32 [B] (row b's slot), tails BF16 [Di, R - 1, slots].
+void qsa_pool_keys_rows_launch(const Tensor& raw_keys, const Tensor& positions,
+                               const Tensor& block_start_rope, const Tensor& norm_weight,
+                               const QsaIndexerGeometry& geometry, const Tensor& block_tables,
+                               const Tensor& rows, Tensor& tails, Tensor& pooled_pages,
+                               cudaStream_t stream);
+
+void qsa_pool_keys_rows_wide_launch(const QsaRowKeys& raw, std::int32_t rows_count, std::int32_t width,
+                                    const Tensor& positions, const Tensor& rope_positions,
+                                    const Tensor& block_start_rope, const Tensor& norm_weight,
+                                    const QsaIndexerGeometry& geometry, const Tensor& block_tables,
+                                    const Tensor& rows, Tensor& tails, Tensor& pooled_pages, cudaStream_t stream);
+
 void qsa_commit_tails_launch(const Tensor& raw_keys, const Tensor& positions,
                              const Tensor& commit_columns, Tensor& tail0,
                              std::int64_t tail_stride_elements, cudaStream_t stream);
@@ -92,7 +106,8 @@ void qsa_select_group_launch(const Tensor& index_q, const Tensor& positions,
 void qsa_sliced_select_launch(const Tensor& index_q, const Tensor& positions,
                               const Tensor& block_table, const Tensor& pooled_pages,
                               std::int32_t columns, QsaExecutionEnvelope envelope, void* scratch,
-                              Tensor& selected, Tensor& counts, DeviceExecutionView execution);
+                              Tensor& selected, Tensor& counts, DeviceExecutionView execution,
+                              const std::int32_t* table_rows = nullptr, std::int64_t table_stride = 0);
 
 // Attention routes: calls whose columns x KV heads fill fewer than the SMs split each column's key
 // list (attention_split.cu, merged by a second kernel); wider calls run one CTA per (column, KV
@@ -116,7 +131,8 @@ struct QsaAttentionPlan {
 void qsa_attention_split_launch(const Tensor& q, const Tensor& positions, const Tensor& selected,
                                 const Tensor& counts, float scale, const PagedKVLayerView& cache,
                                 const QsaAttentionPlan& plan, float* partial, Tensor& out,
-                                cudaStream_t stream);
+                                cudaStream_t stream, const std::int32_t* table_rows = nullptr,
+                                std::int64_t table_stride = 0);
 
 void qsa_attention_wide_launch(const Tensor& q, const Tensor& positions, const Tensor& selected,
                                const Tensor& counts, float scale, const PagedKVLayerView& cache,

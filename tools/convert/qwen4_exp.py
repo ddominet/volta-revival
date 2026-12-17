@@ -57,7 +57,9 @@ import torch
 
 from tools.artifact import ngram_volume
 from tools.artifact.codecs.ggml_blocks import pack_expert_records
-from tools.artifact.formats import GGML_REC_Q2_0_Q2_0, GGML_REC_Q8_0_Q8_0, get_format, ggml_record_format
+from tools.artifact.formats import (
+    GGML_REC_NVFP4_NVFP4, GGML_REC_Q2_0_Q2_0, GGML_REC_Q8_0_Q8_0, get_format, ggml_record_format,
+)
 from tools.artifact.layouts import GGML_EXPERT_RECORD_V1, ggml_expert_record_geometry
 
 from .methods import PrepareRequest, PreparedMethod
@@ -636,9 +638,16 @@ _MERGED = {
 
 
 def split_merged_tensors(gguf: GgufModel) -> None:
-    """Replace each merged ``[a; b]`` tensor of *gguf* by its two row blocks (same file bytes, no copy)."""
+    """Replace each merged ``[a; b]`` tensor of *gguf* by its two row blocks (same file bytes, no copy).
+
+    Also drops the unit dimension of a shared-expert score stored ``[1, hidden]`` (current llama.cpp exports, such as
+    its export of a ModelOpt NVFP4 checkpoint; Unsloth's GGUFs store ``[hidden]``): the same bytes either way.
+    """
     m = gguf.metadata
     rows = {}
+    for name in list(gguf.tensors):
+        if name.endswith(".ffn_gate_inp_shexp.weight") and len(gguf.tensors[name].ne) == 2 and gguf.tensors[name].ne[1] == 1:
+            gguf.tensors[name] = replace(gguf.tensors[name], ne=(gguf.tensors[name].ne[0],))
     for name in list(gguf.tensors):
         layer, suffix = _split_layer(name)
         if layer is None or suffix not in _MERGED:
@@ -685,6 +694,21 @@ def expert_bank(layer: int) -> str:
     return f"text/layers/{layer}/moe/experts"
 
 
+def expert_scales(layer: int) -> str:
+    """The NVFP4 bank's per-expert FP32 factors ``[experts, 3]``: gate, up and down ``weight_scale_2``."""
+    return f"text/layers/{layer}/moe/expert_scales"
+
+
+# GGUF suffix -> (mapping part, the expert tensor it belongs to). "scale" is ModelOpt's weight_scale_2 (a weight
+# factor the engine applies); "input_scale" is the activation scale of NVFP4's 4-bit activations (W4A4), which the
+# V100 routes do not use (they multiply by FP16 or A8 activations), so it is checked and dropped.
+_EXPERT_SCALE_ROLES = {
+    f"ffn_{part}_exps.{kind}": (f"{kind}:{part}", f"ffn_{part}_exps.weight")
+    for part in ("gate", "up", "down")
+    for kind in ("scale", "input_scale")
+}
+
+
 def name_map(gguf: GgufModel, config: dict, policy: MixedExperts | None = None) -> list[TensorMapping]:
     """Map every GGUF tensor; reject unknown, missing or misplaced tensors."""
     layers = config["num_hidden_layers"]
@@ -709,6 +733,10 @@ def name_map(gguf: GgufModel, config: dict, policy: MixedExperts | None = None) 
                 raise GgufError(f"unknown GGUF tensor {name!r}")
             parameter, inputs = _GLOBAL_ROLES[name]
             result.append(TensorMapping(name, parameter, tensor.shape, inputs))
+            continue
+        if layer < layers and suffix in _EXPERT_SCALE_ROLES and _EXPERT_SCALE_ROLES[suffix][1] in expected[layer]:
+            # an NVFP4 expert tensor's per-expert factors (llama.cpp's export of a ModelOpt checkpoint)
+            result.append(TensorMapping(name, expert_scales(layer), tensor.shape, (), _EXPERT_SCALE_ROLES[suffix][0]))
             continue
         if layer >= layers or suffix not in expected[layer]:
             raise GgufError(f"unexpected GGUF tensor {name!r} for this layer")
@@ -820,7 +848,7 @@ def _check_shapes(gguf: GgufModel, config: dict, policy: MixedExperts | None = N
     if ffn_kind(config) == "moe":
         for layer in range(config["num_hidden_layers"]):
             _record_plan(gguf, layer, policy)
-    _check_formats(gguf, config["num_hidden_layers"])
+    _check_formats(gguf, config["num_hidden_layers"], dense=(policy or MixedExperts()).dense_format)
 
 
 # The GGML formats the engine has a route for, per tensor role (src/ops/linear/ggml/ggml_shapes.h: the
@@ -839,14 +867,17 @@ _FORMATS_BY_ROLE = {
 }
 
 
-def _check_formats(gguf: GgufModel, layers: int) -> None:
-    """The text layers' formats; a NextN drafter block (layer >= *layers*) is add_nextn_mtp's."""
+def _check_formats(gguf: GgufModel, layers: int, dense: str = "refuse") -> None:
+    """The text layers' formats; a NextN drafter block (layer >= *layers*) is add_nextn_mtp's. With
+    *dense* "q8_0", a BF16 or F32 tensor in a block-format role is accepted (build_model encodes it)."""
     for name, tensor in gguf.tensors.items():
         layer, suffix = _split_layer(name)
         if layer is not None and layer >= layers:
             continue
         allowed = _FORMATS_BY_ROLE.get(suffix if suffix is not None else name)
         if allowed is None or tensor.type.format in allowed:
+            continue
+        if dense == "q8_0" and tensor.type.name in ("BF16", "F32"):
             continue
         raise GgufError(
             f"{name}: {tensor.type.name} has no engine route for this tensor (it takes "
@@ -887,6 +918,23 @@ def iq4_nl_as_q8_0(source: LogicalSource) -> LogicalSource:
 
 
 MIXED_EXPERT_MODES = ("q8_0", "dominant", "refuse")
+DENSE_FORMATS = ("refuse", "q8_0")
+
+
+def dense_as_q8_0(source: LogicalSource, stats) -> LogicalSource:
+    """A BF16 or F32 matrix as Q8_0 rows (ggml's quantize_row_q8_0_ref), its error added to *stats*."""
+    k = source.shape[-1]
+    read_values = source.read_values
+
+    def encoded(begin: int, end: int) -> EncodedRows:
+        values = read_values(begin * k, end * k).to(torch.float32).numpy().reshape(end - begin, k)
+        codes = ggml_source.encode_q8_0(values)
+        stats.add(values, ggml_source.decode("ggml_q8_0", codes.reshape(-1)).reshape(values.shape))
+        return EncodedRows(
+            "ggml_q8_0", torch.from_numpy(codes.reshape(end - begin, -1)), torch.empty((end - begin, 0), dtype=torch.uint8)
+        )
+
+    return LogicalSource(source.shape, source.label, read_values, encoded)
 
 
 @dataclass
@@ -912,10 +960,19 @@ class MixedExperts:
     ggml: object = None
     importance: object = None
     dominant: str | None = None
+    # How a BF16 or F32 tensor is stored in a role the engine runs only in GGML block formats (the
+    # dense linears, the token embedding and the output head: _FORMATS_BY_ROLE): "refuse" stops the
+    # conversion, "q8_0" encodes it as Q8_0 (ggml's quantize_row_q8_0_ref; the error is reported). A
+    # ModelOpt NVFP4 checkpoint (nvidia/Qwen4-35B-A3B-NVFP4) quantizes only the routed experts and keeps
+    # every other matrix in BF16, which a V100 has no tensor-core route for.
+    dense_format: str = "refuse"
+    dense_errors: object = None  # ggml_source.ErrorStats of the dense Q8_0 encoding
 
     def __post_init__(self) -> None:
         if self.mode not in MIXED_EXPERT_MODES:
             raise ValueError(f"mixed experts mode {self.mode!r} is not one of {MIXED_EXPERT_MODES}")
+        if self.dense_format not in DENSE_FORMATS:
+            raise ValueError(f"dense format {self.dense_format!r} is not one of {DENSE_FORMATS}")
         if self.mode == "dominant" and self.ggml is None:
             raise ValueError("re-encoding experts to the dominant record needs llama.cpp's ggml-base library")
 
@@ -1294,11 +1351,18 @@ def build_model(
         special_token_ids=special,
     )
     banks: dict[str, dict[str, TensorMapping]] = {}
+    factors: dict[str, dict[str, TensorMapping]] = {}  # expert_scales parameter -> part -> mapping
+    if policy.dense_format == "q8_0" and policy.dense_errors is None:
+        policy.dense_errors = ggml_source.ErrorStats()
+    dense_tensors = 0
     rounded_bf16: dict[str, int] = {}  # source type -> values rounded to BF16 (BF16_PARAMETERS)
     rounded_tensors = 0
     widened_bf16 = 0  # FP32_DIRECT tensors the GGUF stores as BF16
     for item in mappings:
         if item.parameter is None or (subset is not None and not subset.keeps(gguf, item.gguf)):
+            continue
+        if item.part is not None and ":" in item.part:
+            factors.setdefault(item.parameter, {})[item.part] = item
             continue
         if item.part is not None:
             banks.setdefault(item.parameter, {})[item.part] = item
@@ -1310,8 +1374,13 @@ def build_model(
         direct_format = tensor.type.format if tensor.type.dtype is not None else "fp32"
         if item.gguf == "token_embd.weight" and tensor.type.format == "ggml_iq4_nl":
             source, direct_format = iq4_nl_as_q8_0(source), "ggml_q8_0"
+        role = layer_suffix(item.gguf) if _split_layer(item.gguf)[0] is not None else item.gguf
         rule = NARROWED.get(layer_suffix(item.gguf))
-        if rule is not None:
+        if (policy.dense_format == "q8_0" and role in _FORMATS_BY_ROLE and tensor.type.name in ("BF16", "F32")
+                and not transposed and rule is None):
+            source, direct_format = dense_as_q8_0(source, policy.dense_errors), "ggml_q8_0"
+            dense_tensors += 1
+        elif rule is not None:
             # The rules (and the verifier's inverse) are defined on the F32 words; any other source
             # representation would be reinterpreted rather than narrowed.
             if tensor.type.name != "F32":
@@ -1357,11 +1426,39 @@ def build_model(
                 model.packing_groups.append(group)
         # The dense SwiGLU's gate and up rows read one input; they stay separate parameters (each
         # its own GGML format, as the GGUF stores them).
+    if dense_tensors:
+        print(f"dense matrices encoded as Q8_0 (--dense-format q8_0): {dense_tensors} BF16/F32 tensors; error "
+              "reported after the conversion", flush=True)
+    dropped_input_scales = 0
     for name, parts in banks.items():
         gate, up, down = parts["gate"], parts["up"], parts["down"]
         experts, intermediate, hidden = gate.shape
         layer = int(name.split("/")[2])
         plan = _record_plan(gguf, layer, policy)
+        scales = factors.pop(expert_scales(layer), {})
+        if plan.format == GGML_REC_NVFP4_NVFP4.name:
+            columns = []
+            for part in _EXPERT_PARTS:
+                item = scales.get(f"scale:{part}")
+                if item is None:
+                    columns.append(torch.ones(experts, dtype=torch.float32))  # a GGUF NVFP4 tensor without factors
+                    continue
+                values = tensor_source(gguf, item.gguf).values().to(torch.float32).reshape(-1)
+                if values.numel() != experts or not bool(torch.isfinite(values).all()) or bool((values <= 0).any()):
+                    raise GgufError(f"{item.gguf}: expected {experts} finite positive per-expert factors")
+                columns.append(values)
+            for part in _EXPERT_PARTS:
+                item = scales.get(f"input_scale:{part}")
+                if item is not None:
+                    values = tensor_source(gguf, item.gguf).values().to(torch.float32)
+                    if not bool(torch.isfinite(values).all()):
+                        raise GgufError(f"{item.gguf}: non-finite activation scale")
+                    dropped_input_scales += 1
+            table = torch.stack(columns, dim=1).contiguous()
+            model.add(Parameter(expert_scales(layer), (experts, 3), array_source(table, expert_scales(layer)),
+                                inputs=(), direct_format="fp32"))
+        elif scales:
+            raise GgufError(f"layer {layer}: per-expert scales accompany {plan.format} experts, not NVFP4 ones")
         if plan.recoded:
             print(f"{plan.describe()}: no engine record holds these types; re-encoded ({plan.method})", flush=True)
         source = ExpertRecordSource(
@@ -1375,6 +1472,11 @@ def build_model(
         model.add(
             Parameter(name, source.shape, source, inputs=gate.inputs, direct_format=source.format)
         )
+    if factors:
+        raise GgufError(f"per-expert scales without an expert bank: {sorted(factors)}")
+    if dropped_input_scales:
+        print(f"NVFP4 experts: {dropped_input_scales} activation-scale tensors (W4A4 input_scale) not used: the V100 "
+              "routes multiply by FP16 / A8 activations", flush=True)
     if mtp is not None:
         if subset is not None:
             raise ValueError("a development subset takes no MTP drafter")
@@ -2088,6 +2190,8 @@ def ngram_row_format(stored: str) -> str:
 def ngram_geometry(gguf: GgufModel, subset: Subset | None = None) -> ngram_volume.VolumeGeometry:
     """The n-gram volume of the GGUF's PLE table, or of a subset's first rows."""
     table = gguf.tensor(PLE_TABLE)
+    if table.type.name == "F16":
+        raise GgufError(f"{PLE_TABLE}: an F16 table is not supported; export it as F32 or BF16")
     rows = table.rows if subset is None else subset.ple_rows
     if not 0 < rows <= table.rows:
         raise GgufError(f"the n-gram volume takes 1 to {table.rows} rows, not {rows}")

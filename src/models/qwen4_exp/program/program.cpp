@@ -94,6 +94,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <exception>
 #include <fstream>
 #include <iterator>
@@ -467,6 +468,8 @@ struct IoLayout {
     // A plain round over several lanes: the slot of each row, each row's RoPE words (3 per row)
     // and pooled-block start (3 per row); the ids, positions and [rows, 3] RoPE words are the call's.
     std::size_t rows_slots = 0, rows_rope = 0, rows_block = 0;
+    // A batched verification round: each column's row's slot (B rows of W columns).
+    std::size_t rows_columns = 0;
     // Refusal steering: each column's steering set (I32, -1 for none) for a call of up to `columns`
     // columns or one per lane, staged with the call's other inputs.
     std::size_t steer = 0;
@@ -485,7 +488,8 @@ struct IoLayout {
         out.rows_slots    = at;
         out.rows_rope     = align(out.rows_slots + 4 * lanes);
         out.rows_block    = align(out.rows_rope + 12 * lanes);
-        at                = align(out.rows_block + 12 * lanes);
+        out.rows_columns  = align(out.rows_block + 12 * lanes);
+        at                = align(out.rows_columns + 4 * columns);
         out.steer         = at;
         at                = align(at + 4 * std::max(columns, lanes));
         out.lora          = at;
@@ -523,7 +527,7 @@ struct IoLayout {
     // Empty when they would not be much smaller than the whole prefix (then upload that).
     std::vector<UploadRange> prefix_ranges(std::size_t columns) const {
         std::size_t starts[] = {ids, positions, rope, block_rope, logit_columns, rows_slots, rows_rope,
-                                rows_block, steer, lora, vision_columns, mtp_vision_columns, mtp_ids, mtp_cells,
+                                rows_block, rows_columns, steer, lora, vision_columns, mtp_vision_columns, mtp_ids, mtp_cells,
                                 mtp_rope, mtp_block_rope, draft_cells, draft_rope, draft_block_rope, draft_anchor};
         std::sort(std::begin(starts), std::end(starts));
         const std::size_t cap = 16 * (columns + 2);
@@ -581,6 +585,13 @@ struct SpecLayout {
     // flat like rows_ple -- row b's W columns at offset b * W of the round's own T = B * W prefix
     // (T <= lanes * width always, since B <= lanes and W <= width).
     std::size_t rows_residuals = 0;
+    // Batched drafting (draft_rows): each row's chain residual (BF16 [w, lanes]), a scratch copy of
+    // every lane's drafter tail, then one block mirrored on the host: the rows' slots (I32 [lanes]),
+    // step-major draft words (step j's ids at [j][lanes], its drafts at [j + 1][lanes]; [0] holds the
+    // anchors), the drafts' probabilities, and per step the cells, [B, 3] RoPE words and [3, B]
+    // pooled-block starts. rows_dslots .. rows_dend is the host mirror's range.
+    std::size_t rows_chain = 0, rows_dtails = 0, rows_dslots = 0, rows_dwords = 0, rows_dprobs = 0,
+                rows_dcells = 0, rows_drope = 0, rows_dblock = 0, rows_dend = 0;
 
     static SpecLayout plan(const TextConfig& c, std::int32_t drafts, std::size_t tail_bytes, std::size_t conv_bytes,
                            std::size_t lanes, const ProgramOptions& o) {
@@ -647,6 +658,16 @@ struct SpecLayout {
             out.rows_tails_layer_stride = align(tail_bytes * lanes);
             out.rows_tails              = take(out.rows_tails_layer_stride * c.attention_layers);
             out.rows_residuals          = take(w * static_cast<std::size_t>(out.width) * lanes * 2);
+            const std::size_t steps     = static_cast<std::size_t>(std::max(drafts, 1));
+            out.rows_chain              = take(w * 2 * lanes);
+            out.rows_dtails             = take(tail_bytes * lanes);
+            out.rows_dslots             = take(4 * lanes);
+            out.rows_dwords             = take(4 * (steps + 1) * lanes);
+            out.rows_dprobs             = take(4 * steps * lanes);
+            out.rows_dcells             = take(4 * steps * lanes);
+            out.rows_drope              = take(12 * steps * lanes);
+            out.rows_dblock             = take(12 * steps * lanes);
+            out.rows_dend               = at;
         }
         out.bytes      = at;
         return out;
@@ -949,7 +970,7 @@ Layout plan_layout(const ProgramOptions& o, const TextConfig& c, std::uint32_t p
     // batched round needs and overruns it (codepulse, PR #451).
     const std::int32_t widest =
         std::max({d.chunk, static_cast<std::int32_t>(d.lanes),
-                  o.mtp_rows_verify ? execution::kMaxForwardRows : 0});
+                  o.mtp_rows_verify ? execution::kMaxVerifyColumns : 0});
     d.work = execution::Forward::workspace_bytes(c, widest, d.pages * kPagedKVPageSize,
                                                  DeviceExecutionView{nullptr, sms}, o.moe_precast_input) +
              ops::sampling_workspace_capacity_bytes(d.token_domain, 1, static_cast<std::int32_t>(d.lanes)) +
@@ -1270,6 +1291,9 @@ public:
             spec_backing_.fill(0);
             allocated += plan_.spec.bytes;
             spec_host_ = PinnedHostBuffer(4 * plan_.spec.w_count + 64);
+            if (plan_.spec.rows_dend != 0) {
+                rows_draft_host_ = PinnedHostBuffer(plan_.spec.rows_dend - plan_.spec.rows_dslots);
+            }
             // --gdn-async-commit: a stream and two events, no device memory.
             if (options_.gdn_async_commit) { fold_stream_ = std::make_unique<GdnFoldStream>(); }
         }
@@ -1827,6 +1851,22 @@ public:
         if (layers.size() != c_.num_hidden_layers) {
             throw std::logic_error("Qwen3.8-Flash-Next: the CPU miss service (--cpu-verify-misses, "
                                    "--prefill-cpu-share) needs one expert bank per layer");
+        }
+        // NVFP4 banks: the CPU multiplies by the same per-expert factors as the GPU, from a host copy that lives as
+        // long as the service.
+        {
+            std::size_t index = 0;
+            for (const auto& bank : parameters_.model.expert_banks()) {
+                auto& layer = layers.at(index++);
+                if (bank.expert_scales == nullptr) { continue; }
+                auto& host = cpu_expert_scales_.emplace_back(static_cast<std::size_t>(bank.experts) * 3);
+                if (cudaMemcpy(host.data(), bank.expert_scales, host.size() * sizeof(float), cudaMemcpyDefault) !=
+                    cudaSuccess) {
+                    (void)cudaGetLastError();
+                    throw std::runtime_error("the CPU miss service could not copy an NVFP4 bank's expert factors");
+                }
+                layer.expert_scales = host.data();
+            }
         }
         ops::offloaded_moe::CpuMissService::Options o;
         o.workers     = p.workers;
@@ -6914,6 +6954,7 @@ private:
         auto* rope        = reinterpret_cast<std::int32_t*>(host + io.rope);
         auto* block       = reinterpret_cast<std::int32_t*>(host + io.rows_block);
         auto* slots       = reinterpret_cast<std::int32_t*>(host + io.rows_slots);
+        auto* column_slot = reinterpret_cast<std::int32_t*>(host + io.rows_columns);
         auto* steer       = reinterpret_cast<std::int32_t*>(host + io.steer);
         auto* lora        = reinterpret_cast<std::int32_t*>(host + io.lora);
         const auto B      = static_cast<std::int32_t>(lanes.size());
@@ -6932,6 +6973,7 @@ private:
                 const std::int32_t column = b * W + j;
                 ids[column]   = L().history[static_cast<std::size_t>(first) + static_cast<std::size_t>(j)];
                 pos[column]   = static_cast<std::int32_t>(first) + j;
+                column_slot[column] = slots[b];
                 steer[column] = L().base != nullptr ? L().base->steering : -1;
             }
             stage_rope(L().rope, first, W, std::span<std::int32_t>(rope, 3ULL * static_cast<std::size_t>(total)),
@@ -6970,6 +7012,7 @@ private:
         execution::ForwardRowsVerifyBatch b;
         for (const std::uint32_t lane : lanes) { b.slots.push_back(static_cast<std::int32_t>(lane)); }
         b.slot_ids         = Tensor(base + io.rows_slots, DType::I32, {B});
+        b.column_slots     = Tensor(base + io.rows_columns, DType::I32, {T});
         b.width            = W;
         b.ids              = Tensor(base + io.ids, DType::I32, {T});
         b.positions        = Tensor(base + io.positions, DType::I32, {T});
@@ -7077,6 +7120,14 @@ private:
                                                    runtime::TokenMaskProvider* masks, Clock::time_point start) {
         if (!options_.mtp_joint_acceptance || !options_.mtp_rows_verify) { return std::nullopt; }
         const auto B = static_cast<std::int32_t>(sequences.size());
+        // Above four rows a round can verify one draft a row, which does not pay for its B serial
+        // drafter steps: eight rows served 417.5 tok/s in total against 427.0 decoding plain (NVFP4
+        // lab, 700-token greedy answers). NINFER_MTP_ROWS_MAX overrides.
+        static const std::int32_t kRowsMax = [] {
+            const char* value = std::getenv("NINFER_MTP_ROWS_MAX");
+            return value != nullptr ? std::max(1, std::atoi(value)) : 4;
+        }();
+        if (B > kRowsMax) { return std::nullopt; }
         std::array<std::int32_t, kMaximumLanes> limits{};
         for (std::int32_t b = 0; b < B; ++b) {
             select_lane(ContractAccess::lane(sequences[static_cast<std::size_t>(b)]));
@@ -7091,23 +7142,134 @@ private:
             if (limit <= 0) { return std::nullopt; }
             limits[static_cast<std::size_t>(b)] = limit;
         }
-        // Fewer drafts per row as rows are added, so N * W stays within the column bound below:
-        // two rows verify three drafts each, three or four rows one, five or more decode plain.
-        const std::int32_t shared_limit = std::min(*std::min_element(limits.begin(), limits.begin() + B),
-                                                   execution::kMaxForwardRows / B - 1);
+        // Fewer drafts per row as rows are added, so N * W stays within the column bound below
+        // (kMaxVerifyColumns, 16), and at most kRowsDrafts: each row drafts its tokens one drafter
+        // step at a time, so B rows of D drafts are B * D serial steps a round. NVFP4 lab, 700-token
+        // greedy code answers: two rows at 7 drafts served 184.5 tok/s in total against 232.6 at 3.
+        // Two to four rows verify three drafts each, five to eight one (NINFER_MTP_ROWS_DRAFTS).
+        static const std::int32_t kRowsDrafts = [] {
+            const char* value = std::getenv("NINFER_MTP_ROWS_DRAFTS");
+            return value != nullptr ? std::max(1, std::atoi(value)) : 3;
+        }();
+        const std::int32_t shared_limit = std::min({*std::min_element(limits.begin(), limits.begin() + B),
+                                                    execution::kMaxVerifyColumns / B - 1, kRowsDrafts});
         if (shared_limit <= 0) { return std::nullopt; }
         // The dense Ops' column-invariance bound (design doc: "the real ceiling on N is the dense
         // Ops' column-invariance bound, N * W <= kMaxForwardRows"), checked here, before staging or
         // drafting anything, so a config that cannot batch (e.g. 2 lanes at --mtp 7) declines to the
         // existing plain decode_rows() fallback instead of reaching run_rows_verify_front's own
         // bound check after both lanes are already committed to this round.
-        if (B * (shared_limit + 1) > execution::kMaxForwardRows) { return std::nullopt; }
+        if (B * (shared_limit + 1) > execution::kMaxVerifyColumns) { return std::nullopt; }
         return verify_rows(sequences, shared_limit, start);
     }
 
     // The round's speculative verification over every row in `sequences`: every row drafts the
     // same shared ceiling, verified together in one batched forward call; acceptance stays per row
     // (accept_row above) against each row's own joint-acceptance-trimmed count.
+    // Every row's `limit` drafts in batched drafter steps (Forward MtpCall::row_slots): step j runs
+    // all rows' cells S_b - 1 + j in one call instead of one call a row, then one download and one
+    // sync for the round (mtp_draft syncs once a row). Each row's chain starts from its saved
+    // residual and its anchor, and pools from a scratch copy of its drafter tail, as mtp_draft's
+    // does; the drafts only steer acceptance, verification decides what is emitted. Fills
+    // row_drafts / row_kept (joint acceptance per row) and returns true, or returns false without
+    // drafting when the batched step cannot run (NINFER_MTP_ROWS_DRAFT=0 turns it off).
+    bool draft_rows(std::span<const std::uint32_t> lanes, std::int32_t limit,
+                    std::array<std::vector<TokenId>, kMaximumLanes>& row_drafts,
+                    std::array<std::int32_t, kMaximumLanes>& row_kept) {
+        static const bool enabled = [] {
+            const char* value = std::getenv("NINFER_MTP_ROWS_DRAFT");
+            return value == nullptr || std::string_view(value) != "0";
+        }();
+        const auto& sp = plan_.spec;
+        const auto B   = static_cast<std::int32_t>(lanes.size());
+        if (!enabled || sp.rows_dend == 0 || limit < 1 || limit > std::max(plan_.drafts, 1) ||
+            !options_.mtp_joint_acceptance || !forward_->mtp_rows_supported(B)) {
+            return false;
+        }
+        const nvtx::ScopedRange range(nvtx::Name::DecodeMtpDraft, nvtx::Category::Decode);
+        const cudaStream_t s    = device_.stream;
+        const std::size_t lanes_n = plan_.lanes;
+        auto* host              = static_cast<std::byte*>(rows_draft_host_.data());
+        const auto host_at      = [&](std::size_t offset) { return host + (offset - sp.rows_dslots); };
+        auto* slots             = reinterpret_cast<std::int32_t*>(host_at(sp.rows_dslots));
+        auto* words             = reinterpret_cast<std::int32_t*>(host_at(sp.rows_dwords));
+        auto* probs             = reinterpret_cast<float*>(host_at(sp.rows_dprobs));
+        auto* cells             = reinterpret_cast<std::int32_t*>(host_at(sp.rows_dcells));
+        auto* rope              = reinterpret_cast<std::int32_t*>(host_at(sp.rows_drope));
+        auto* block             = reinterpret_cast<std::int32_t*>(host_at(sp.rows_dblock));
+        const std::size_t column = 2ULL * c_.residual_width();
+        std::byte* base          = spec_base();
+        for (std::int32_t b = 0; b < B; ++b) {
+            const std::uint32_t lane = lanes[static_cast<std::size_t>(b)];
+            select_lane(lane);
+            mtp_write_pending();
+            slots[b] = static_cast<std::int32_t>(lane);
+            words[b] = L().history.back();
+            const auto S = static_cast<std::int32_t>(L().state_tokens);
+            for (std::int32_t j = 0; j < limit; ++j) {
+                const std::int32_t cell = S - 1 + j;
+                const std::size_t step  = static_cast<std::size_t>(j) * lanes_n;
+                cells[step + b]         = cell;
+                stage_rope_value(rope_of(L().rope, static_cast<std::uint32_t>(cell)),
+                                 std::span<std::int32_t>(rope + 3 * step, 3ULL * static_cast<std::size_t>(B)), B, b);
+                const RopePosition start = block_start_rope(L().rope, static_cast<std::uint32_t>(cell), c_.qsa.compress_ratio);
+                for (std::size_t a = 0; a < 3; ++a) { block[3 * step + 3 * static_cast<std::size_t>(b) + a] = start[a]; }
+            }
+            CUDA_CHECK(cudaMemcpyAsync(base + sp.rows_chain + static_cast<std::size_t>(b) * column, saved_residual().data,
+                                       column, cudaMemcpyDeviceToDevice, s));
+        }
+        CUDA_CHECK(cudaMemcpyAsync(base + sp.rows_dtails, mtp_tails_.data, mtp_tails_.bytes(), cudaMemcpyDeviceToDevice, s));
+        CUDA_CHECK(cudaMemcpyAsync(base + sp.rows_dslots, host, sp.rows_dend - sp.rows_dslots, cudaMemcpyHostToDevice, s));
+        const Tensor chain(base + sp.rows_chain, DType::BF16, {dim(c_.residual_width()), B});
+        const Tensor tails(base + sp.rows_dtails, DType::BF16, {mtp_tails_.ne[0], mtp_tails_.ne[1], mtp_tails_.ne[2]});
+        const Tensor row_slots(base + sp.rows_dslots, DType::I32, {B});
+        const auto word = [&](std::size_t offset) { return reinterpret_cast<std::int32_t*>(base + offset); };
+        // The steps read only fixed buffers (the rows' words, chain and tails above), so one graph
+        // per (rows, steps) serves every round of that shape.
+        RowsDraftGraph& graph = rows_draft_graphs_[B * 64 + limit];
+        replay(graph.definition, graph.exec, graph.runs, [&] {
+        for (std::int32_t j = 0; j < limit; ++j) {
+            const std::size_t step = static_cast<std::size_t>(j) * lanes_n;
+            execution::MtpCall call;
+            call.residuals        = chain;
+            call.ids              = Tensor(word(sp.rows_dwords) + step, DType::I32, {B});
+            call.positions        = Tensor(word(sp.rows_dcells) + step, DType::I32, {B});
+            call.rope_positions   = Tensor(word(sp.rows_drope) + 3 * step, DType::I32, {B, 3});
+            call.block_start_rope = Tensor(word(sp.rows_dblock) + 3 * step, DType::I32, {3, B});
+            call.tail             = tails;
+            call.kv_only          = false;
+            call.residual_out     = chain;
+            call.drafts           = Tensor(word(sp.rows_dwords) + step + lanes_n, DType::I32, {B});
+            call.probs            = Tensor(reinterpret_cast<float*>(base + sp.rows_dprobs) + step, DType::FP32, {B});
+            call.row_slots        = row_slots;
+            forward_->run_mtp(call);
+        }
+        });
+        CUDA_CHECK(cudaMemcpyAsync(host_at(sp.rows_dwords), base + sp.rows_dwords, sp.rows_dcells - sp.rows_dwords,
+                                   cudaMemcpyDeviceToHost, s));
+        {
+            const nvtx::ScopedRange wait(nvtx::Name::DecodeMtpWait, nvtx::Category::Decode);
+            device_.synchronize();
+        }
+        std::array<float, 64> row_probs{};
+        for (std::int32_t b = 0; b < B; ++b) {
+            select_lane(lanes[static_cast<std::size_t>(b)]);
+            auto& drafted = row_drafts[static_cast<std::size_t>(b)];
+            drafted.resize(static_cast<std::size_t>(limit));
+            for (std::int32_t j = 0; j < limit; ++j) {
+                const std::size_t step = static_cast<std::size_t>(j) * lanes_n;
+                drafted[static_cast<std::size_t>(j)]   = words[step + lanes_n + static_cast<std::size_t>(b)];
+                row_probs[static_cast<std::size_t>(j)] = probs[step + static_cast<std::size_t>(b)];
+            }
+            const std::span<const float> p(row_probs.data(), static_cast<std::size_t>(limit));
+            const int kept    = joint_acceptance_window(p, L().joint_threshold.current());
+            L().joint_offered = kept;
+            std::copy_n(p.begin(), kept, L().joint_probs.begin());
+            row_kept[static_cast<std::size_t>(b)] = kept;
+        }
+        return true;
+    }
+
     PendingBatch verify_rows(std::span<const SequenceHandle> sequences, std::int32_t limit, Clock::time_point start) {
         const nvtx::ScopedRange range(nvtx::Name::DecodeMtpRound, nvtx::Category::Decode);
         // --cpu-verify-misses: the round's CPU legs report to a clear error word, matching the
@@ -7143,6 +7305,10 @@ private:
                                                  plan_.tail, c_.attention_layers, cudaMemcpyDeviceToDevice,
                                                  device_.stream));
                 }
+            }
+            const bool batched_drafts = draft_rows(lanes, limit, row_drafts, row_kept);
+            for (std::int32_t b = 0; b < B && !batched_drafts; ++b) {
+                select_lane(lanes[static_cast<std::size_t>(b)]);
                 const auto drafted = mtp_draft(limit);
                 const std::span<const float> probs(static_cast<const float*>(draft_probs_host_.data()),
                                                    static_cast<std::size_t>(limit));
@@ -8043,6 +8209,8 @@ private:
     // --cpu-verify-misses or --prefill-cpu-share: the CPU miss service (its thread runs for the
     // Program's life; declared before the forward and the graphs so it is destroyed after them, once
     // the destructor has synchronized) and the mapped error word its calls' waits report to.
+    // NVFP4 banks' per-expert factors in host memory for the CPU miss service (declared first: destroyed after it).
+    std::vector<std::vector<float>> cpu_expert_scales_;
     std::unique_ptr<ops::offloaded_moe::CpuMissService> cpu_misses_;
     std::optional<PinnedHostBuffer> cpu_error_; // set only with either option
     std::uint32_t* cpu_error_device_ = nullptr;
@@ -8131,6 +8299,13 @@ private:
     // MTP speculation (see the MTP section).
     DeviceBuffer spec_backing_;
     PinnedHostBuffer spec_host_{1};
+    PinnedHostBuffer rows_draft_host_{1}; // draft_rows' staging and results (SpecLayout::rows_dslots..rows_dend)
+    struct RowsDraftGraph {
+        DecodeGraphDefinition definition;
+        DecodeGraphExecutable exec;
+        std::uint64_t runs = 0;
+    };
+    std::map<std::int32_t, RowsDraftGraph> rows_draft_graphs_; // draft_rows' steps, by rows * 64 + steps
     Tensor mtp_tail_, ple_state_, ple_slot_;
     void* tails_base_ = nullptr;
     std::size_t tail_layer_stride_ = 0; // bytes between one layer's tail and the next, of one lane
@@ -8338,7 +8513,7 @@ std::uint32_t shared_expert_columns(const ProgramOptions& options) {
     // arena (codepulse, PR #451).
     return std::max({std::min(options.prefill_chunk, options.max_context), options.max_concurrency,
                      1U + verify_drafts(options),
-                     options.mtp_rows_verify ? static_cast<std::uint32_t>(execution::kMaxForwardRows) : 0U});
+                     options.mtp_rows_verify ? static_cast<std::uint32_t>(execution::kMaxVerifyColumns) : 0U});
 }
 
 std::uint64_t plan_shared_expert_workspace(const ProgramOptions& options, const TextConfig& config) {
@@ -8543,7 +8718,7 @@ CpuMissPlan plan_cpu_misses(const ProgramOptions& options) {
         const int single_row_columns = static_cast<int>(1 + verify_drafts(options));
         p.verify_columns = options.mtp_rows_verify
                                 ? std::min(static_cast<int>(options.max_concurrency) * single_row_columns,
-                                           execution::kMaxForwardRows)
+                                           execution::kMaxVerifyColumns)
                                 : single_row_columns;
         p.pcie_divisor   = defaults.pcie_divisor;
     }

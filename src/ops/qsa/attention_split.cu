@@ -112,6 +112,9 @@ struct Planes {
     const __half* k_scale;
     const __half* v_scale;
     const std::int32_t* table;
+    // Several sequences (qsa_attention_rows): column c reads table + rows[c] * stride.
+    const std::int32_t* rows = nullptr;
+    std::int64_t stride      = 0;
 };
 
 // Stage tile `tile` of the list into `st` (zero-filled past the list).
@@ -205,6 +208,7 @@ __global__ void __launch_bounds__(kThreads)
     const int g         = lane >> 2;
     const int quad      = lane & 3;
 
+    if (planes.rows != nullptr) { planes.table += planes.rows[column] * planes.stride; }
     const int p          = positions[column];
     const int n          = (p + 1) / kR;
     const int count      = counts[column];
@@ -726,6 +730,7 @@ __global__ void __launch_bounds__(kThreads, 3)
     const int warp    = tid >> 5;
     const int lane    = tid & 31;
 
+    if (planes.rows != nullptr) { planes.table += planes.rows[column] * planes.stride; }
     const int p          = positions[column];
     const int n          = (p + 1) / kR;
     const int count      = counts[column];
@@ -1187,12 +1192,13 @@ std::size_t qsa_attention_partial_bytes(std::int32_t tokens, std::int32_t query_
 void qsa_attention_split_launch(const Tensor& q, const Tensor& positions, const Tensor& selected,
                                 const Tensor& counts, float scale, const PagedKVLayerView& cache,
                                 const QsaAttentionPlan& plan, float* partial, Tensor& out,
-                                cudaStream_t stream) {
+                                cudaStream_t stream, const std::int32_t* table_rows,
+                                std::int64_t table_stride) {
     const Planes planes{static_cast<const std::int8_t*>(cache.k_pages.data),
                         static_cast<const std::int8_t*>(cache.v_pages.data),
                         static_cast<const __half*>(cache.k_scale_pages.data),
                         static_cast<const __half*>(cache.v_scale_pages.data),
-                        static_cast<const std::int32_t*>(cache.block_table.data)};
+                        static_cast<const std::int32_t*>(cache.block_table.data), table_rows, table_stride};
     const int query_heads = q.ne[1], kv_heads = cache.num_kv_heads;
     if (query_heads == 24 && kv_heads == 2) {
         launch_split<24, 2>(q, positions, selected, counts, scale, planes, plan, partial, out, stream);

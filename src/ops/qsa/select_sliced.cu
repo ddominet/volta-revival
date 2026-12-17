@@ -87,16 +87,22 @@ __device__ __forceinline__ float reduce_scatter_32(float (&v)[32], int lane) {
 }
 
 // Grid (CTAs per tile, tiles of 16 group columns). Each CTA first zeroes its share of the group's
-// selection state (histograms and arrival counters).
+// selection state (histograms and arrival counters). Rows: several sequences, one column each
+// (qsa_select_blocks_rows); a tile is one column, read through its own table (table + rows[c] *
+// table_stride), so a column's scores are those of its one-column call.
+template <bool Rows>
 __global__ void __launch_bounds__(kScoreThreads, kScoreCtasPerSm)
     sliced_score_kernel(const bf16* __restrict__ index_q, const bf16* __restrict__ pooled,
                     const std::int32_t* __restrict__ table, const std::int32_t* __restrict__ positions,
                     int group_begin, int group_columns, float* __restrict__ scores, int score_stride,
-                    std::uint32_t* __restrict__ clear, int clear_words, bool skip_dense_clear) {
+                    std::uint32_t* __restrict__ clear, int clear_words, bool skip_dense_clear,
+                    const std::int32_t* __restrict__ rows, std::int64_t table_stride) {
     __shared__ float4 qs[kScoreTileColumns][kScoreHeadSlots][32];
     __shared__ int column_blocks[kScoreTileColumns];
-    const int c0 = static_cast<int>(blockIdx.y) * kScoreTileColumns;
-    const int nc = min(kScoreTileColumns, group_columns - c0);
+    constexpr int kTileColumns = Rows ? 1 : kScoreTileColumns;
+    const int c0 = static_cast<int>(blockIdx.y) * kTileColumns;
+    const int nc = min(kTileColumns, group_columns - c0);
+    if constexpr (Rows) { table += rows[group_begin + c0] * table_stride; }
     const int t0 = group_begin + c0;
     int tile_blocks = 0;
     for (int c = 0; c < nc; ++c) {
@@ -104,7 +110,17 @@ __global__ void __launch_bounds__(kScoreThreads, kScoreCtasPerSm)
     }
     // Every CTA sees the same columns. Dense selection returns before accessing these buffers.
     if (skip_dense_clear && tile_blocks <= kTopBlocks) { return; }
-    {
+    if constexpr (Rows) {
+        // Each tile clears its own column's histogram and arrival counter (clear_words = columns *
+        // (bins + 1): the histograms, then one counter a column), so a dense tile that returned above
+        // leaves no other column's state uncleared.
+        const int columns = clear_words / (kScoreBins + 1);
+        const int c       = group_begin + c0;
+        for (int i = static_cast<int>(blockIdx.x * kScoreThreads + threadIdx.x); i <= kScoreBins;
+             i += static_cast<int>(gridDim.x) * kScoreThreads) {
+            clear[i < kScoreBins ? c * kScoreBins + i : columns * kScoreBins + c] = 0;
+        }
+    } else {
         const std::int64_t ctas = static_cast<std::int64_t>(gridDim.x) * gridDim.y;
         const std::int64_t cta  = static_cast<std::int64_t>(blockIdx.y) * gridDim.x + blockIdx.x;
         const int begin         = static_cast<int>(clear_words * cta / ctas);
@@ -517,7 +533,8 @@ std::size_t qsa_sliced_select_scratch_bytes(QsaExecutionEnvelope envelope, std::
 
 void qsa_sliced_select_launch(const Tensor& index_q, const Tensor& positions, const Tensor& block_table,
                               const Tensor& pooled_pages, std::int32_t columns, QsaExecutionEnvelope envelope,
-                              void* scratch, Tensor& selected, Tensor& counts, DeviceExecutionView execution) {
+                              void* scratch, Tensor& selected, Tensor& counts, DeviceExecutionView execution,
+                              const std::int32_t* table_rows, std::int64_t table_stride) {
     const std::int32_t stride     = sliced_score_stride(envelope);
     const std::int32_t max_blocks = static_cast<std::int32_t>(envelope.max_visible_keys) / kRatio;
     auto* scores     = static_cast<float*>(scratch);
@@ -525,7 +542,7 @@ void qsa_sliced_select_launch(const Tensor& index_q, const Tensor& positions, co
                                                         scores_bytes(envelope, columns));
     auto* arrivals   = histograms + static_cast<std::size_t>(columns) * kScoreBins;
     const int sms    = execution.multiprocessor_count;
-    const int tiles  = ceil_div(columns, kScoreTileColumns);
+    const int tiles  = table_rows != nullptr ? columns : ceil_div(columns, kScoreTileColumns);
     const auto* index  = static_cast<const bf16*>(index_q.data);
     const auto* pooled = static_cast<const bf16*>(pooled_pages.data);
     const auto* table  = static_cast<const std::int32_t*>(block_table.data);
@@ -539,8 +556,15 @@ void qsa_sliced_select_launch(const Tensor& index_q, const Tensor& positions, co
         const char* value = std::getenv("NINFER_QSA_SKIP_DENSE_HIST");
         return value && std::string_view(value) == "1";
     }();
-    sliced_score_kernel<<<dim3(ctas, tiles), kScoreThreads, 0, execution.stream>>>(
-        index, pooled, table, pos, 0, columns, scores, stride, histograms, clear_words, skip_dense_clear);
+    if (table_rows != nullptr) {
+        sliced_score_kernel<true><<<dim3(ctas, tiles), kScoreThreads, 0, execution.stream>>>(
+            index, pooled, table, pos, 0, columns, scores, stride, histograms, clear_words, skip_dense_clear,
+            table_rows, table_stride);
+    } else {
+        sliced_score_kernel<false><<<dim3(ctas, tiles), kScoreThreads, 0, execution.stream>>>(
+            index, pooled, table, pos, 0, columns, scores, stride, histograms, clear_words, skip_dense_clear,
+            nullptr, 0);
+    }
     check_launch("sliced block scores");
     const std::size_t smem =
         kCandidateBytes + sizeof(unsigned) * 4 * static_cast<std::size_t>(ceil_div(max_blocks + 1, 128));

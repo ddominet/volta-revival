@@ -40,6 +40,8 @@ struct ExpertBank {
     const std::uint8_t* host_records    = nullptr;
     const std::uint8_t* device_records  = nullptr;
     std::uint64_t artifact_offset       = 0; // partial RAM residency: record 0's logical artifact offset
+    // NVFP4 records: device FP32 [E][3] per-expert factors (ops::MoeExpertSource::expert_scales); null otherwise.
+    const float* expert_scales          = nullptr;
 };
 
 struct InstanceInfo {

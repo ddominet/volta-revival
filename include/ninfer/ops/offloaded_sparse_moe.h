@@ -195,8 +195,11 @@ enum class CpuIsa : std::uint8_t { kScalar, kAvx2 };
 void expert_forward_cpu(CpuIsa isa, QType format, const std::uint8_t* record, int ncols,
                         const std::uint16_t* const* x, std::uint16_t* const* y);
 // The same for an expert of `shape` (hidden and intermediate multiples of 64; Qwen4-35B-A3B's kQwen4A3bShape).
+// NVFP4 records (GGML_REC_NVFP4_NVFP4) need `factors`: the expert's gate, up and down factors (a ModelOpt checkpoint's
+// weight_scale_2, as MoeExpertSource::expert_scales holds them), multiplied into each row's sum exactly as the GPU
+// routes do; every other format takes none.
 void expert_forward_cpu(CpuIsa isa, QType format, MoeShape shape, const std::uint8_t* record, int ncols,
-                        const std::uint16_t* const* x, std::uint16_t* const* y);
+                        const std::uint16_t* const* x, std::uint16_t* const* y, const float* factors = nullptr);
 
 struct CpuExpertJob {
     const std::uint8_t* record = nullptr;
@@ -205,6 +208,8 @@ struct CpuExpertJob {
     int ncols                  = 0; // 1..kMaxColumns
     const std::uint16_t* x[kMaxColumns]{};
     std::uint16_t* y[kMaxColumns]{};
+    // NVFP4 records: the expert's gate, up and down factors (host memory); null for every other format.
+    const float* factors = nullptr;
 };
 
 // The CPU expert engine's worker team: a round quantizes every job's columns, computes gate/up
@@ -376,6 +381,10 @@ struct MoeExpertSource {
     // call is staged.
     std::int32_t zero_copy_misses = 0;
     MoeCpuChannel cpu;
+    // NVFP4 records (GGML_REC_NVFP4_NVFP4): device FP32 [E][3], expert e's gate, up and down factors (a ModelOpt
+    // checkpoint's weight_scale_2), multiplied into each row's sum before SwiGLU (gate, up) and before the BF16
+    // rounding (down). Required for that format on the GPU routes; unused by every other format.
+    const float* expert_scales = nullptr;
 };
 
 /// Points `source` at a per-expert host address table (MoeExpertSource::host_slots): device memory
@@ -492,6 +501,9 @@ public:
         // changes entries only while no call is pending, each with a release store through
         // std::atomic_ref (the service loads them with acquire). Null: the bank.
         const std::uint8_t* const* slots = nullptr;
+        // NVFP4 records: host FP32 [E][3] per-expert factors (a copy of MoeExpertSource::expert_scales), owned by the
+        // caller for the service's life; required for that format, null for every other.
+        const float* expert_scales = nullptr;
     };
     struct Options {
         int workers         = 6;  // including the service thread

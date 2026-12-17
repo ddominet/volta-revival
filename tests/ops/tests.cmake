@@ -118,6 +118,11 @@ ninfer_add_op_test(ninfer_offloaded_moe_dsv4_test
 ninfer_add_op_test(ninfer_offloaded_moe_qwen4_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_qwen4.cu"
   LIBRARIES ninfer_ops)
+# NVFP4 records (llama.cpp's export of a ModelOpt NVFP4 checkpoint) at the same shape, with per-expert factors:
+# extreme UE4M3 half scales, every placement bit for bit, FP64 with the factors, the refusals.
+ninfer_add_op_test(ninfer_offloaded_moe_qwen4_nvfp4_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_qwen4_nvfp4.cu"
+  LIBRARIES ninfer_ops)
 # The wide expert route (experts with more than 8 columns in a call): bit for bit against the CPU
 # engine at T in {9, 64, 65, 2048, 4096} in every placement, FP64 on a sample of entries, and with
 # NINFER_TEST_ARTIFACT the real expert banks.

@@ -283,4 +283,127 @@ void qsa_attention(const Tensor& q, const Tensor& positions, const Tensor& selec
                                execution.stream);
 }
 
+namespace {
+
+void require_rows(const Tensor& block_tables, const Tensor& rows, std::int32_t b) {
+    require(b >= 1 && b <= kQsaRowsMax, "rows: B must be in [1, kQsaRowsMax]");
+    require(contiguous(block_tables, DType::I32) && block_tables.ne[0] >= 1 && block_tables.ne[1] >= 1 &&
+                block_tables.ne[2] == 1 && block_tables.ne[3] == 1,
+            "rows: block_tables must be contiguous I32 [pages, sequences]");
+    require(contiguous(rows, DType::I32) && rows.numel() == b, "rows: rows must be contiguous I32 [B]");
+}
+
+} // namespace
+
+void qsa_pool_keys_rows(const Tensor& raw_keys, const Tensor& positions, const Tensor& block_start_rope,
+                        const Tensor& norm_weight, const QsaIndexerGeometry& geometry,
+                        const Tensor& block_tables, const Tensor& rows, Tensor& tails, Tensor& pooled_pages,
+                        cudaStream_t stream) {
+    require_geometry(geometry);
+    require(contiguous(raw_keys, DType::BF16) && raw_keys.ne[0] == kQsaIndexDim && raw_keys.ne[1] >= 1 &&
+                raw_keys.ne[2] == 1 && raw_keys.ne[3] == 1,
+            "rows: raw_keys must be contiguous BF16 [128, B]");
+    const std::int32_t b = raw_keys.ne[1];
+    require_rows(block_tables, rows, b);
+    require_positions(positions, b);
+    require(contiguous(block_start_rope, DType::I32) && block_start_rope.numel() == 3 * b,
+            "rows: block_start_rope must be contiguous I32 [3, B]");
+    require_norm_weight(norm_weight);
+    require_pooled(pooled_pages, block_tables);
+    require(contiguous(tails, DType::BF16) && tails.ne[0] == kQsaIndexDim && tails.ne[1] == kQsaBlockTokens - 1 &&
+                tails.ne[2] == block_tables.ne[1] && tails.ne[3] == 1,
+            "rows: tails must be contiguous BF16 [128, R - 1, sequences]");
+    qsa_pool_keys_rows_launch(raw_keys, positions, block_start_rope, norm_weight, geometry, block_tables, rows,
+                              tails, pooled_pages, stream);
+}
+
+void qsa_pool_keys_rows_wide(const QsaRowKeys& raw, std::int32_t width, const Tensor& positions,
+                             const Tensor& rope_positions, const Tensor& block_start_rope,
+                             const Tensor& norm_weight, const QsaIndexerGeometry& geometry,
+                             const Tensor& block_tables, const Tensor& rows, Tensor& tails, Tensor& pooled_pages,
+                             cudaStream_t stream) {
+    require_geometry(geometry);
+    const std::int32_t b = rows.numel();
+    require(width >= 1 && b >= 1 && b * width <= kQsaRowsMax, "rows wide: B W must be in [1, kQsaRowsMax]");
+    require_rows(block_tables, rows, b);
+    for (std::int32_t r = 0; r < b; ++r) { require(raw.rows[r] != nullptr, "rows wide: every row needs its raw keys"); }
+    require_positions(positions, b * width);
+    require_rope_positions(rope_positions, b * width);
+    require(contiguous(block_start_rope, DType::I32) && block_start_rope.numel() == 3 * b,
+            "rows wide: block_start_rope must be contiguous I32 [3, B]");
+    require_norm_weight(norm_weight);
+    require_pooled(pooled_pages, block_tables);
+    require(contiguous(tails, DType::BF16) && tails.ne[0] == kQsaIndexDim && tails.ne[1] == kQsaBlockTokens - 1 &&
+                tails.ne[2] >= b && tails.ne[3] == 1,
+            "rows wide: tails must be contiguous BF16 [128, R - 1, >= B]");
+    qsa_pool_keys_rows_wide_launch(raw, b, width, positions, rope_positions, block_start_rope, norm_weight, geometry,
+                                   block_tables, rows, tails, pooled_pages, stream);
+}
+
+bool qsa_select_blocks_rows_supported(std::int32_t rows, QsaExecutionEnvelope envelope) {
+    return rows >= 1 && rows <= kQsaRowsMax && qsa_sliced_select(1, envelope) && qsa_sliced_select(rows, envelope);
+}
+
+void qsa_select_blocks_rows(const Tensor& index_q, const Tensor& positions, const Tensor& block_tables,
+                            const Tensor& rows, const Tensor& pooled_pages, const QsaIndexerGeometry& geometry,
+                            QsaExecutionEnvelope envelope, WorkspaceArena& workspace, Tensor& selected,
+                            Tensor& counts, DeviceExecutionView execution) {
+    require_geometry(geometry);
+    require_envelope(envelope);
+    require_execution(execution);
+    require(contiguous(index_q, DType::BF16) && index_q.ne[0] == kQsaIndexDim &&
+                index_q.ne[1] == kQsaIndexHeads && index_q.ne[2] >= 1 && index_q.ne[3] == 1,
+            "rows: index_q must be contiguous BF16 [128, 4, B]");
+    const std::int32_t b = index_q.ne[2];
+    require_rows(block_tables, rows, b);
+    require(qsa_select_blocks_rows_supported(b, envelope), "rows: selection needs the sliced route");
+    require_positions(positions, b);
+    require_pooled(pooled_pages, block_tables);
+    require(contiguous(selected, DType::I32) && selected.ne[0] == kQsaTopBlocks && selected.ne[1] == b &&
+                selected.ne[2] == 1 && selected.ne[3] == 1,
+            "rows: selected must be contiguous I32 [top, B]");
+    require(contiguous(counts, DType::I32) && counts.numel() == b, "rows: counts must be contiguous I32 [B]");
+    auto scope            = workspace.scope();
+    const DeviceSpan span = workspace.alloc_bytes(qsa_sliced_select_scratch_bytes(envelope, b));
+    qsa_sliced_select_launch(index_q, positions, block_tables, pooled_pages, b, envelope, span.data, selected,
+                             counts, execution, static_cast<const std::int32_t*>(rows.data), block_tables.ne[0]);
+}
+
+void qsa_attention_rows(const Tensor& q, const Tensor& positions, const Tensor& selected, const Tensor& counts,
+                        AttentionHeadGeometry heads, const QsaIndexerGeometry& geometry, float scale,
+                        const PagedKVLayerView& cache, const Tensor& block_tables, const Tensor& rows,
+                        WorkspaceArena& workspace, Tensor& out, DeviceExecutionView execution) {
+    require_heads(heads);
+    require_geometry(geometry);
+    require_execution(execution);
+    require(std::isfinite(scale) && scale > 0.0F, "scale must be positive and finite");
+    const std::int32_t hq = heads.query_heads, hkv = heads.kv_heads;
+    require(contiguous(q, DType::BF16) && q.ne[0] == kQsaHeadDim && q.ne[1] == hq && q.ne[2] >= 1 && q.ne[3] == 1,
+            "rows: q must be contiguous BF16 [256, Hq, B]");
+    const std::int32_t b = q.ne[2];
+    require_rows(block_tables, rows, b);
+    require(b <= kQsaColumnInvariantTokens, "rows: B above the column-invariant bound");
+    require(contiguous(out, DType::BF16) && out.ne[0] == kQsaHeadDim && out.ne[1] == hq && out.ne[2] == b &&
+                out.ne[3] == 1,
+            "rows: out must be contiguous BF16 [256, Hq, B]");
+    require_positions(positions, b);
+    require(contiguous(selected, DType::I32) && selected.ne[0] == kQsaTopBlocks && selected.ne[1] == b &&
+                selected.ne[2] == 1 && selected.ne[3] == 1,
+            "rows: selected must be contiguous I32 [top, B]");
+    require(contiguous(counts, DType::I32) && counts.numel() == b, "rows: counts must be contiguous I32 [B]");
+    require(cache.storage == KvCacheStorage::Int8Group64 && cache.head_dim == kQsaHeadDim &&
+                cache.num_kv_heads == hkv && cache.k_pages.data != nullptr && cache.v_pages.data != nullptr &&
+                cache.k_scale_pages.data != nullptr && cache.v_scale_pages.data != nullptr,
+            "rows: cache must be the Int8Group64 D256 profile with the call's Hkv");
+    const QsaAttentionPlan plan = qsa_attention_plan(b, hkv, execution.multiprocessor_count);
+    require(plan.splits > 1, "rows: the plan must take the split route");
+    auto scope     = workspace.scope();
+    float* partial = static_cast<float*>(
+        workspace.alloc_bytes(align256(qsa_attention_partial_bytes(b, hq, plan))).data);
+    PagedKVLayerView view = cache;
+    view.block_table      = block_tables;
+    qsa_attention_split_launch(q, positions, selected, counts, scale, view, plan, partial, out, execution.stream,
+                               static_cast<const std::int32_t*>(rows.data), block_tables.ne[0]);
+}
+
 } // namespace ninfer::ops

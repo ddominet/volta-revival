@@ -1,0 +1,20 @@
+{"phase": "decode", "case": "math", "trial": 0, "prompt_n": 67, "completion": 512, "decode_tps": 228.4}
+{"phase": "decode", "case": "math", "trial": 1, "prompt_n": 67, "completion": 512, "decode_tps": 233.5}
+{"phase": "decode", "case": "math", "trial": 2, "prompt_n": 67, "completion": 512, "decode_tps": 234.5}
+{"phase": "decode", "case": "math", "trial": 3, "prompt_n": 67, "completion": 512, "decode_tps": 234.3}
+{"phase": "decode", "case": "edit", "trial": 0, "prompt_n": 1110, "completion": 1058, "decode_tps": 616.5, "edit_exact": true}
+{"phase": "decode", "case": "edit", "trial": 1, "prompt_n": 7, "completion": 1058, "decode_tps": 623.7, "edit_exact": true}
+{"phase": "decode", "case": "edit", "trial": 2, "prompt_n": 7, "completion": 1058, "decode_tps": 623.8, "edit_exact": true}
+{"phase": "decode", "case": "edit", "trial": 3, "prompt_n": 7, "completion": 1058, "decode_tps": 615.0, "edit_exact": true}
+{"phase": "decode", "case": "code", "trial": 0, "prompt_n": 57, "completion": 512, "decode_tps": 221.3}
+{"phase": "decode", "case": "code", "trial": 1, "prompt_n": 57, "completion": 512, "decode_tps": 222.6}
+{"phase": "decode", "case": "code", "trial": 2, "prompt_n": 57, "completion": 512, "decode_tps": 197.9}
+{"phase": "decode", "case": "code", "trial": 3, "prompt_n": 57, "completion": 512, "decode_tps": 222.1}
+{"phase": "decode", "case": "story", "trial": 0, "prompt_n": 58, "completion": 512, "decode_tps": 124.1}
+{"phase": "decode", "case": "story", "trial": 1, "prompt_n": 58, "completion": 512, "decode_tps": 140.3}
+{"phase": "decode", "case": "story", "trial": 2, "prompt_n": 58, "completion": 512, "decode_tps": 140.4}
+{"phase": "decode", "case": "story", "trial": 3, "prompt_n": 58, "completion": 512, "decode_tps": 139.5}
+{"phase": "cold", "length": "30k", "wall_s": 5.874, "prompt_n": 29503, "cache_n": 0, "ttft_s": 4.582, "prefill_tps": 6439.5, "decode_tps": 202.6, "completion": 256, "tag": true, "vram_mib": 23116, "power_w": 54.6, "temp_c": 52}
+{"phase": "cold", "length": "121k", "wall_s": 17.57, "prompt_n": 115268, "cache_n": 0, "ttft_s": 16.387, "prefill_tps": 7034.0, "decode_tps": 226.9, "completion": 256, "tag": true, "vram_mib": 24106, "power_w": 57.7, "temp_c": 57}
+{"phase": "warm-first", "length": "30k", "wall_s": 5.339, "prompt_n": 29502, "cache_n": 0, "ttft_s": 4.088, "prefill_tps": 7216.2, "decode_tps": 207.8, "completion": 256, "tag": true}
+{"phase": "warm-turn", "length": "30k", "wall_s": 1.973, "prompt_n": 3686, "cache_n": 29757, "ttft_s": 0.828, "prefill_tps": 4453.2, "decode_tps": 179.9, "completion": 202}

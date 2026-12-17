@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# serve.sh [PROFILE]: start ninfer-serve for Qwen4-35B-A3B (UD-Q6_K_XL) on one Tesla V100 32 GB with a
+# serve.sh [PROFILE]: start ninfer-serve for Qwen4-35B-A3B (NVFP4 or UD-Q6_K_XL) on one Tesla V100 32 GB with a
 # validated profile. Every flag and switch below is the set the published benchmarks were measured with
 # (BENCHMARKS.md); change them only to measure something else.
 #
@@ -10,8 +10,9 @@
 #   eight-sessions  8 x  65,536 tokens                  no (not validated with them)
 #
 # Required:
-#   NINFER_MODEL          the converted model (qwen4_35b_a3b_ud_q6_k_xl.ninfer, see LLM_SETUP.md)
-#   NINFER_NGRAM_VOLUME   its n-gram table (qwen4_35b_a3b_ud_q6_k_xl.ngram)
+#   NINFER_MODEL          the converted model (qwen4_35b_a3b_nvfp4.ninfer or qwen4_35b_a3b_ud_q6_k_xl.ninfer,
+#                         see LLM_SETUP.md)
+#   NINFER_NGRAM_VOLUME   its n-gram table (.ngram)
 # Optional:
 #   NINFER_SERVER         the sm_70 binary (default: build-v100/apps/ninfer-serve in this checkout)
 #   NINFER_GPU            nvidia-smi index or UUID of the V100 (default: the only V100, else refuse)
@@ -99,6 +100,8 @@ args=(
   --prefill-chunk 1024
 )
 [ "$copies" = 1 ] && args+=(--ngram-draft-tokens 15)
+# Several sessions decode in one pass and verify their drafts together (batched attention and drafter).
+[ "$lanes" -gt 1 ] && args+=(--mtp-rows-verify)
 [ -n "${NINFER_API_KEY:-}" ] && args+=(--api-key "$NINFER_API_KEY")
 [ -n "${NINFER_ALLOWED_HOST:-}" ] && args+=(--allowed-host "$NINFER_ALLOWED_HOST")
 # Images: encoded in expert frames lent for the moment (NINFER_PARTIAL_WIDE_LEND above). The smaller media

@@ -236,4 +236,52 @@ void qsa_attention(const Tensor& q, const Tensor& positions, const Tensor& selec
     AttentionHeadGeometry heads, const QsaIndexerGeometry& geometry, KvCacheStorage storage,
     std::int32_t min_tokens, std::int32_t max_tokens, DeviceExecutionView execution);
 
+/**
+ * Several sequences, one column each (multi-row decode): the three per-column QSA Ops above for B
+ * rows in one launch each. Row b is a one-column call at positions[b] of sequence rows[b] of a
+ * shared paged pool: its block table is column rows[b] of block_tables (I32 [pages, sequences]),
+ * its tail is tails[:, :, rows[b]] (BF16 [Di, R - 1, sequences]). Each row's outputs and state
+ * updates are bit for bit those of the one-column Op through that row's table and tail; rows name
+ * pairwise distinct sequences. B is at most kQsaRowsMax.
+ *
+ * qsa_pool_keys_rows: raw_keys BF16 [Di, B], positions I32 [B], block_start_rope I32 [3, B] (row
+ * b's three axes contiguous at word 3 b).
+ * qsa_select_blocks_rows: index_q BF16 [Di, index_heads, B]; only where
+ * qsa_select_blocks_rows_supported (the sliced selection route a one-column call takes).
+ * qsa_attention_rows: cache supplies the planes (its block_table is not read).
+ * Selection and attention read `rows` per column: a batched verification passes each column's
+ * slot (B rows of W columns, up to kQsaRowsMax columns in all).
+ */
+inline constexpr std::int32_t kQsaRowsMax = 16;
+
+// Batched verification: B rows of W consecutive columns each (columns [b W, (b + 1) W) of
+// positions I32 [B W] and rope_positions I32 [B W, 3] axis-major), row b's raw keys BF16 [Di, W]
+// at raw.rows[b], its tail at tails[:, :, b] (BF16 [Di, R - 1, B], indexed by row), its table
+// through slot rows[b]. Row b's effects are those of qsa_pool_keys over its W columns.
+struct QsaRowKeys {
+    const void* rows[kQsaRowsMax];
+};
+void qsa_pool_keys_rows_wide(const QsaRowKeys& raw, std::int32_t width, const Tensor& positions,
+                             const Tensor& rope_positions, const Tensor& block_start_rope,
+                             const Tensor& norm_weight, const QsaIndexerGeometry& geometry,
+                             const Tensor& block_tables, const Tensor& rows, Tensor& tails, Tensor& pooled_pages,
+                             cudaStream_t stream);
+
+void qsa_pool_keys_rows(const Tensor& raw_keys, const Tensor& positions, const Tensor& block_start_rope,
+                        const Tensor& norm_weight, const QsaIndexerGeometry& geometry,
+                        const Tensor& block_tables, const Tensor& rows, Tensor& tails, Tensor& pooled_pages,
+                        cudaStream_t stream);
+
+[[nodiscard]] bool qsa_select_blocks_rows_supported(std::int32_t rows, QsaExecutionEnvelope envelope);
+
+void qsa_select_blocks_rows(const Tensor& index_q, const Tensor& positions, const Tensor& block_tables,
+                            const Tensor& rows, const Tensor& pooled_pages, const QsaIndexerGeometry& geometry,
+                            QsaExecutionEnvelope envelope, WorkspaceArena& workspace, Tensor& selected,
+                            Tensor& counts, DeviceExecutionView execution);
+
+void qsa_attention_rows(const Tensor& q, const Tensor& positions, const Tensor& selected, const Tensor& counts,
+                        AttentionHeadGeometry heads, const QsaIndexerGeometry& geometry, float scale,
+                        const PagedKVLayerView& cache, const Tensor& block_tables, const Tensor& rows,
+                        WorkspaceArena& workspace, Tensor& out, DeviceExecutionView execution);
+
 } // namespace ninfer::ops

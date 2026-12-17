@@ -184,6 +184,13 @@ def main(argv=None):
         "is re-encoded as Q8_0 (default, nearly exact), as the model's most common record (dominant: "
         "llama.cpp's quantizers, needs --ggml-base, optional --imatrix), or refused",
     )
+    parser.add_argument(
+        "--dense-format",
+        choices=qwen4_exp.DENSE_FORMATS,
+        default="refuse",
+        help="qwen4exp GGUF: a BF16/F32 dense linear, token embedding or output head (a ModelOpt NVFP4 checkpoint "
+        "exported by llama.cpp keeps every non-expert matrix in BF16) is refused (default) or encoded as Q8_0",
+    )
     parser.add_argument("--imatrix", type=Path, help="with --mixed-experts dominant: llama.cpp importance matrix")
     parser.add_argument(
         "--ggml-base",
@@ -216,7 +223,7 @@ def main(argv=None):
         raise ValueError("a GGUF model supplies only the text component and takes no --source")
     if not gguf and (args.ngram_out or args.ngram_reuse or args.mtp_gguf or args.mmproj):
         raise ValueError("--ngram-out, --ngram-reuse, --mtp-gguf and --mmproj apply to a GGUF model")
-    qwen4_only = args.ple_gguf or args.mixed_experts != "q8_0" or args.imatrix
+    qwen4_only = args.ple_gguf or args.mixed_experts != "q8_0" or args.imatrix or args.dense_format != "refuse"
     if not gguf and qwen4_only:
         raise ValueError("--ple-gguf, --mixed-experts and --imatrix apply to a qwen4exp GGUF model")
     if args.imatrix and args.mixed_experts != "dominant":
@@ -225,6 +232,7 @@ def main(argv=None):
         raise ValueError("--ngram-reuse and --ngram-out are exclusive")
     ngram_out = None
     mtp = mmproj = None
+    policy = None
     with ExitStack() as stack:
         if gguf:
             base = stack.enter_context(GgufModel(args.model))
@@ -274,7 +282,7 @@ def main(argv=None):
                     old = base.replace_tensor(table)
                     print(f"n-gram table: {table.type.name} rows from {args.ple_gguf} (the model's are {old.type.name})",
                           flush=True)
-                policy = qwen4_exp.MixedExperts(args.mixed_experts)
+                policy = qwen4_exp.MixedExperts(args.mixed_experts, dense_format=args.dense_format)
                 if args.mixed_experts == "dominant":
                     from .requant_experts import Ggml, Importance
 
@@ -369,6 +377,8 @@ def main(argv=None):
             f"wrote {args.out}: {report['objects']} objects, {len(report['files'])} files, {report['seconds']:.1f}s",
             flush=True,
         )
+        if policy is not None and policy.dense_errors is not None and policy.dense_errors.values:
+            print(f"dense matrices as Q8_0: {policy.dense_errors.describe()}", flush=True)
         if ngram_out is not None:
             # The artifact names a volume id that only this volume carries: without the volume
             # it is unusable, and it would block a retry at the same --out.

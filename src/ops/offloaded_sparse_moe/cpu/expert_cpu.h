@@ -74,12 +74,28 @@ struct ExpertSub {
     std::int8_t w[32];
     int m[2];
     float c;
-    float o; // the offset of an affine format (Q4_K, Q5_K): W[j] = c m w - o; 0 for the others
+    float o;  // the offset of an affine format (Q4_K, Q5_K): W[j] = c m w - o; 0 for the others
+    float c1; // a split-scale format's (NVFP4) scale of values 16-31: c then scales values 0-15, m = {1, 1}
 };
 
 // Q4_K and Q5_K sub-blocks carry an offset (canonical_ggml.h step 4b).
 constexpr bool is_affine_format(QType format) noexcept {
     return format == QType::GGML_Q4_K || format == QType::GGML_Q5_K;
+}
+
+// NVFP4 sub-blocks keep one FP32 scale per 16-value half (ExpertSub::c, c1): their UE4M3 half scales differ by up
+// to 2^17, so no int32 multiplier pair holds them exactly. The rowdot accumulates the halves' exact integer
+// products one after the other, values 0-15 first (the GPU's sub_accumulate, moe_layer.cu).
+constexpr bool is_split_format(QType format) noexcept { return format == QType::GGML_NVFP4; }
+
+// Half of a UE4M3 scale byte (NVFP4's values are decoded doubled, as the signed bytes 0 +-1 +-2 +-3 +-4 +-6 +-8
+// +-12): 2^(e - 8) (1 + m / 8), m 2^-10 for e = 0; 0x7F (NaN) as 0, like ggml; the sign bit ignored. The GPU's
+// nvfp4_scale_half (expert_decode.cuh), bit for bit.
+inline float nvfp4_scale_half(std::uint32_t x) {
+    const std::uint32_t exponent = (x >> 3) & 0xF, mantissa = x & 7;
+    if (x == 0x7F) { return 0.0F; }
+    if (exponent == 0) { return static_cast<float>(mantissa) * 0.0009765625F; }
+    return canon::f32_from_bits(((exponent + 119U) << 23) | (mantissa << 20));
 }
 
 // Sub-block s (0-based along K) of a row of `format`.
@@ -109,11 +125,14 @@ void quantize_f32(const float* x, int k, std::int8_t* q, float* d);
 
 // Gate/up unit u: intermediates 32u..32u+31 of every column, SwiGLU, and their A8 group
 // (codes hq[c] + 32u, scale hd[c][u]).
+// factors: an NVFP4 expert's gate, up and down factors (null for the other formats), applied to each row value
+// with one FP32 product before SwiGLU (gate, up) and before the BF16 rounding (down).
 void gate_up_unit(CpuIsa isa, const RecordGeometry& geometry, const std::uint8_t* record,
-                  const A8Act* x, int ncols, int u, std::int8_t* const* hq, float* const* hd);
+                  const A8Act* x, int ncols, int u, std::int8_t* const* hq, float* const* hd,
+                  const float* factors = nullptr);
 
 // Down rows [r0, r1) of every column, rounded to BF16 into y[c][r].
 void down_rows(CpuIsa isa, const RecordGeometry& geometry, const std::uint8_t* record,
-               const A8Act* h, int ncols, int r0, int r1, std::uint16_t* const* y);
+               const A8Act* h, int ncols, int r0, int r1, std::uint16_t* const* y, const float* factors = nullptr);
 
 } // namespace ninfer::ops::offloaded_moe::detail

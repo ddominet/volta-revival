@@ -77,6 +77,8 @@ const char* name(QType f) {
     case QType::GGML_REC_IQ3_S_IQ4_NL: return "iq3_s+iq4_nl";
     case QType::GGML_REC_IQ4_XS_IQ4_NL: return "iq4_xs+iq4_nl";
     case QType::GGML_REC_Q8_0_Q8_0: return "q8_0+q8_0";
+    case QType::GGML_REC_Q6_K_Q6_K: return "q6_k+q6_k";
+    case QType::GGML_REC_NVFP4_NVFP4: return "nvfp4+nvfp4";
     default: return "?";
     }
 }
@@ -123,7 +125,9 @@ std::vector<std::uint8_t> bank_bytes(QType format, int experts, std::uint64_t st
 
 std::uint64_t stride_of(QType format) { return (om::record_geometry(format, shape()).bytes + 255) / 256 * 256; }
 std::vector<QType> formats() {
-    if (g_qwen4) { return {QType::GGML_REC_Q8_0_Q8_0, QType::GGML_REC_IQ2_XS_IQ4_NL, QType::GGML_REC_IQ4_XS_IQ4_NL}; }
+    if (g_qwen4) {
+        return {QType::GGML_REC_Q8_0_Q8_0, QType::GGML_REC_Q6_K_Q6_K, QType::GGML_REC_NVFP4_NVFP4};
+    }
     return {std::begin(kFormats), std::end(kFormats)};
 }
 
@@ -175,6 +179,11 @@ void bench_gpu(int experts, int reps, int misses, bool precast, bool registers) 
         cuda_ok(cudaHostGetDevicePointer(reinterpret_cast<void**>(&host_dev), host, 0), "mapped");
         std::memcpy(host, bytes.data(), bytes.size());
         DeviceBuffer staging(stride * experts);
+        DeviceBuffer factors(static_cast<std::size_t>(experts) * 3 * 4);
+        {
+            const std::vector<float> ones(static_cast<std::size_t>(experts) * 3, 1.0F / 512);
+            factors.copy_from_host(ones.data(), ones.size() * 4);
+        }
         for (int t : {1, 2, 4, 8}) {
             // Routing: every column selects every expert, weights irrelevant here.
             std::vector<float> logits(static_cast<std::size_t>(experts + 1) * t);
@@ -219,6 +228,7 @@ void bench_gpu(int experts, int reps, int misses, bool precast, bool registers) 
                 source.zero_copy_misses = placement == 4 ? misses : 0;
                 source.precast_input    = precast;
                 source.gate_up_variant  = registers ? ops::GateUpVariant::Registers : ops::GateUpVariant::Staged;
+                source.expert_scales    = static_cast<const float*>(factors.p);
                 const Tensor xt(x.p, DType::BF16, {hidden(), t});
                 Tensor ot(out.p, DType::BF16, {hidden(), experts * t});
                 // The call as decode issues it, replayed from a CUDA graph, and launched eagerly.
@@ -255,6 +265,82 @@ void bench_gpu(int experts, int reps, int misses, bool precast, bool registers) 
             }
         }
         cudaFreeHost(host);
+    }
+}
+
+// Prefill: Qwen4's 256 experts all resident, each column routed to 8 random experts (top-8 of random logits), widths
+// of prefill chunks; the tensor-core route serves these when enabled (NINFER_SM70_MOE_EXPERT_HMMA=1). Time per call
+// and per token, warm (the experts stay in VRAM and prefill reads them once a chunk).
+void bench_prefill(int reps) {
+    constexpr int kE = 256, kK = 8;
+    std::mt19937 rng(11);
+    cudaStream_t stream = nullptr;
+    cuda_ok(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
+    cudaEvent_t a, b;
+    cuda_ok(cudaEventCreate(&a), "event");
+    cuda_ok(cudaEventCreate(&b), "event");
+    std::printf("GPU prefill, %d resident experts, top-%d random routing, median of %d\n", kE, kK, reps);
+    std::printf("%-14s %5s %10s %10s %8s\n", "format", "T", "call us", "us/token", "tok/s");
+    for (QType format : formats()) {
+        const std::uint64_t stride = stride_of(format);
+        const auto bytes           = bank_bytes(format, kE, stride, rng);
+        DeviceBuffer frames(bytes.size());
+        frames.copy_from_host(bytes.data(), bytes.size());
+        std::vector<std::int32_t> f(kE);
+        for (int e = 0; e < kE; ++e) { f[e] = e; }
+        DeviceBuffer d_frames(f.size() * 4);
+        d_frames.copy_from_host(f.data(), f.size() * 4);
+        DeviceBuffer factors(static_cast<std::size_t>(kE) * 3 * 4);
+        {
+            const std::vector<float> ones(static_cast<std::size_t>(kE) * 3, 1.0F / 512);
+            factors.copy_from_host(ones.data(), ones.size() * 4);
+        }
+        for (int t : {1, 2, 4, 8, 16, 64, 256, 1024, 4096}) {
+            std::vector<float> logits(static_cast<std::size_t>(kE + 1) * t);
+            std::normal_distribution<float> n(0.0F, 2.0F);
+            for (auto& v : logits) { v = n(rng); }
+            DeviceBuffer d_logits(logits.size() * 4), ids(static_cast<std::size_t>(kK) * t * 4), weights(ids.bytes),
+                gate(static_cast<std::size_t>(t) * 4), dispatch(ops::moe_dispatch_bytes(kE, kK * t));
+            d_logits.copy_from_host(logits.data(), logits.size() * 4);
+            ops::MoeRouting routing{Tensor(ids.p, DType::I32, {kK, t}), Tensor(weights.p, DType::FP32, {kK, t}),
+                                    Tensor(gate.p, DType::FP32, {t})};
+            auto view = ops::carve_moe_dispatch(dispatch.p, kE, kK * t);
+            ops::moe_route_dispatch(Tensor(d_logits.p, DType::FP32, {kE + 1, t}), kK, routing, view, nullptr, nullptr);
+            cuda_ok(cudaDeviceSynchronize(), "route");
+            std::vector<std::uint16_t> xh(static_cast<std::size_t>(hidden()) * t);
+            std::normal_distribution<float> nx(0.0F, 1.0F);
+            for (auto& v : xh) {
+                const float fv = nx(rng);
+                std::uint32_t u;
+                std::memcpy(&u, &fv, 4);
+                v = static_cast<std::uint16_t>(u >> 16);
+            }
+            const int max_jobs = std::min(kE, kK * t);
+            DeviceBuffer x(xh.size() * 2), out(static_cast<std::size_t>(kK) * t * hidden() * 2),
+                workspace(ops::moe_experts_workspace_bytes(max_jobs, kK * t, t, false));
+            x.copy_from_host(xh.data(), xh.size() * 2);
+            ops::MoeExpertSource source;
+            source.format        = format;
+            source.frame_base    = static_cast<const std::uint8_t*>(frames.p);
+            source.frames        = static_cast<const std::int32_t*>(d_frames.p);
+            source.record_stride = stride;
+            source.host_records  = static_cast<const std::uint8_t*>(frames.p); // every expert resident: never read
+            source.expert_scales = static_cast<const float*>(factors.p);
+            const Tensor xt(x.p, DType::BF16, {hidden(), t});
+            Tensor ot(out.p, DType::BF16, {hidden(), kK * t});
+            std::vector<double> us;
+            for (int r = 0; r < reps + 3; ++r) {
+                cuda_ok(cudaEventRecord(a, stream), "record");
+                ops::moe_experts(xt, view, source, kK, max_jobs, workspace.p, ot, stream);
+                cuda_ok(cudaEventRecord(b, stream), "record");
+                cuda_ok(cudaEventSynchronize(b), "sync");
+                float ms = 0.0F;
+                cuda_ok(cudaEventElapsedTime(&ms, a, b), "elapsed");
+                if (r >= 3) { us.push_back(ms * 1000.0); }
+            }
+            const double m = median(us);
+            std::printf("%-14s %5d %10.1f %10.3f %8.0f\n", name(format), t, m, m / t, t / m * 1e6);
+        }
     }
 }
 
@@ -327,5 +413,9 @@ int main(int argc, char** argv) {
     }
     if (mode == "gpu" || mode == "all") { bench_gpu(experts, reps, misses, precast != 0, registers != 0); }
     if (mode == "cpu" || mode == "all") { bench_cpu(reps); }
+    if (mode == "prefill") {
+        g_qwen4 = true;
+        bench_prefill(reps);
+    }
     return 0;
 }

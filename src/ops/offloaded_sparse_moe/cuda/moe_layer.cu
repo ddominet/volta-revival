@@ -774,6 +774,37 @@ __device__ __forceinline__ int2 code_offsets(const int4& a0, const int4& a1) {
     }
 }
 
+// Step 4 of one sub-block: its integer products lo (values 0-15) and hi (16-31) into a lane partial. A split-scale
+// format (NVFP4, moe::device::kSplitHalves) applies each half's own scale, lo first, as two canonical accumulates;
+// every other format forms the integer P = m0 lo + m1 hi under its one scale.
+template <QType F>
+__device__ __forceinline__ float sub_accumulate(float partial, const moe::device::Sub& w, float da, int lo, int hi) {
+    if constexpr (moe::device::kSplitHalves<F>) {
+        return canon::accumulate(canon::accumulate(partial, w.c, da, lo), w.c1, da, hi);
+    } else {
+        return canon::accumulate(partial, w.c, da, w.m0 * lo + w.m1 * hi);
+    }
+}
+
+// The expert's per-matrix factor (part 0 gate, 1 up, 2 down: NVFP4's weight_scale_2, MoeExpertSource::expert_scales)
+// and its product with a row value; formats without one keep the row value as it is.
+template <QType F>
+__device__ __forceinline__ float expert_factor(const MoeExpertSource& source, int expert, int part) {
+    if constexpr (moe::device::kSplitHalves<F>) {
+        return source.expert_scales[3 * expert + part];
+    } else {
+        return 1.0F;
+    }
+}
+template <QType F>
+__device__ __forceinline__ float scaled(float value, float factor) {
+    if constexpr (moe::device::kSplitHalves<F>) {
+        return __fmul_rn(value, factor);
+    } else {
+        return value;
+    }
+}
+
 // The canonical rowdot of R consecutive rows (shared memory, row_bytes apart) against n <= NC A8
 // columns (shared memory), the whole warp: lane l takes sub-blocks l, l + 32, ... of every row, each
 // row keeping its own lane partials, so the rows' latency chains overlap without changing any row's
@@ -812,7 +843,7 @@ __device__ __forceinline__ void row_dots(const std::uint8_t* rows, std::uint32_t
                     hi     = __dp4a(w[r].v[5], a1.y, hi);
                     hi     = __dp4a(w[r].v[6], a1.z, hi);
                     hi     = __dp4a(w[r].v[7], a1.w, hi);
-                    v[r][c] = canon::accumulate(v[r][c], w[r].c, da, w[r].m0 * lo + w[r].m1 * hi);
+                    v[r][c] = sub_accumulate<F>(v[r][c], w[r], da, lo, hi);
                     if constexpr (moe::device::kAffineExpert<F>) {
                         v[r][c] = canon::accumulate_offset(v[r][c], w[r].o, da, sum);
                     }
@@ -840,7 +871,7 @@ __device__ __forceinline__ void row_dots(const std::uint8_t* rows, std::uint32_t
 template <QType F>
 constexpr bool kGateUpInPlace =
 #if defined(NINFER_SM70)
-    F == QType::GGML_Q8_0 || F == QType::GGML_Q5_K || F == QType::GGML_Q6_K;
+    F == QType::GGML_Q8_0 || F == QType::GGML_Q5_K || F == QType::GGML_Q6_K || F == QType::GGML_NVFP4;
 #else
     F == QType::GGML_Q4_K || F == QType::GGML_Q5_K || F == QType::GGML_Q6_K;
 #endif
@@ -882,7 +913,7 @@ __device__ __forceinline__ void row_dots_half16(const std::uint8_t* rows, std::u
                 hi     = __dp4a(w[r].v[5], a1.y, hi);
                 hi     = __dp4a(w[r].v[6], a1.z, hi);
                 hi     = __dp4a(w[r].v[7], a1.w, hi);
-                v[r][c] = canon::accumulate(v[r][c], w[r].c, da, w[r].m0 * lo + w[r].m1 * hi);
+                v[r][c] = sub_accumulate<F>(v[r][c], w[r], da, lo, hi);
                 if constexpr (moe::device::kAffineExpert<F>) {
                     v[r][c] = canon::accumulate_offset(v[r][c], w[r].o, da, sum);
                 }
@@ -950,6 +981,7 @@ __global__ void __launch_bounds__(kThreads)
     const int job         = job_base + static_cast<int>(blockIdx.y);
     if (job >= *dispatch.job_count || (cpu_flags != nullptr && cpu_flags[job] != 0)) { return; }
     const int expert           = dispatch.jobs[job];
+    const float factor_gate = expert_factor<F>(source, expert, 0), factor_up = expert_factor<F>(source, expert, 1);
     const int u                = blockIdx.x;
     const std::uint8_t* record = job_record(source, job_records, expert, job);
     const int first = dispatch.offsets[expert], count = dispatch.offsets[expert + 1] - first;
@@ -1017,7 +1049,7 @@ __global__ void __launch_bounds__(kThreads)
         for (int i = threadIdx.x; i < U * n; i += blockDim.x) {
             const int k = i % U, c = i / U;
             h_rows[static_cast<std::size_t>(first + pass + c) * Dm::kIntermediate + U * u + k] =
-                Dm::swiglu(sm.y[c][k], sm.y[c][U + k]);
+                Dm::swiglu(scaled<F>(sm.y[c][k], factor_gate), scaled<F>(sm.y[c][U + k], factor_up));
         }
     }
 }
@@ -1066,6 +1098,29 @@ __device__ __forceinline__ int sub_product(const moe::device::Sub& w, const int4
     return w.m0 * lo + w.m1 * hi;
 }
 
+// sub_product's two halves (lo, hi), for a split-scale format, and the sub-block's accumulate into a partial.
+__device__ __forceinline__ int2 sub_halves(const moe::device::Sub& w, const int4& a0, const int4& a1) {
+    int lo = __dp4a(w.v[0], a0.x, 0);
+    lo     = __dp4a(w.v[1], a0.y, lo);
+    lo     = __dp4a(w.v[2], a0.z, lo);
+    lo     = __dp4a(w.v[3], a0.w, lo);
+    int hi = __dp4a(w.v[4], a1.x, 0);
+    hi     = __dp4a(w.v[5], a1.y, hi);
+    hi     = __dp4a(w.v[6], a1.z, hi);
+    hi     = __dp4a(w.v[7], a1.w, hi);
+    return make_int2(lo, hi);
+}
+template <QType F>
+__device__ __forceinline__ float sub_accumulate_product(float partial, const moe::device::Sub& w, float da, const int4& a0,
+                                                        const int4& a1) {
+    if constexpr (moe::device::kSplitHalves<F>) {
+        const int2 p = sub_halves(w, a0, a1);
+        return sub_accumulate<F>(partial, w, da, p.x, p.y);
+    } else {
+        return canon::accumulate(partial, w.c, da, sub_product(w, a0, a1));
+    }
+}
+
 // The canonical rowdots of one gate row and one up row (global memory, wherever the record lives)
 // against n <= NC precast columns (codes cq[c], scales cd[c]: the column's planes), the whole warp;
 // every lane returns gate row value g[c] and up row value u[c]. See above for the order.
@@ -1077,6 +1132,8 @@ __device__ __forceinline__ void gate_up_pair(const std::uint8_t* gate, const std
     using Format = moe::device::ExpertFormat<F>;
     static_assert(Dm::kXGroups == 2 * 32 || Dm::kXGroups == 2 * 32 + 16,
                   "the passes assume 64 or 80 sub-blocks a row");
+    static_assert(!moe::device::kSplitHalves<F> || Dm::kXGroups == 2 * 32,
+                  "pass 3 splits a sub-block's one product across lanes: split-scale formats take 64-sub-block rows");
     const int lane = threadIdx.x % 32;
 #pragma unroll
     for (int c = 0; c < NC; ++c) {
@@ -1094,8 +1151,8 @@ __device__ __forceinline__ void gate_up_pair(const std::uint8_t* gate, const std
                 const int4* a  = reinterpret_cast<const int4*>(cq[c] + s * canon::kA8Values);
                 const int4 a0  = a[0], a1 = a[1];
                 const float da = cd[c][s];
-                g[c]           = canon::accumulate(g[c], wg.c, da, sub_product(wg, a0, a1));
-                u[c]           = canon::accumulate(u[c], wu.c, da, sub_product(wu, a0, a1));
+                g[c]           = sub_accumulate_product<F>(g[c], wg, da, a0, a1);
+                u[c]           = sub_accumulate_product<F>(u[c], wu, da, a0, a1);
             }
         }
     }
@@ -1156,6 +1213,7 @@ __global__ void __launch_bounds__(kThreads, kRegistersBlocksPerSm)
         const int job = job_base + item / Dm::registers_row_blocks();
         if (cpu_flags != nullptr && cpu_flags[job] != 0) { continue; }
         const int expert           = dispatch.jobs[job];
+        const float factor_gate = expert_factor<F>(source, expert, 0), factor_up = expert_factor<F>(source, expert, 1);
         const int i                = (item % Dm::registers_row_blocks()) * kRegistersRows + warp;
         const std::uint8_t* record = job_record(source, job_records, expert, job);
         const std::uint8_t* gate   = record + static_cast<std::size_t>(i) * g.gate_up_row_bytes;
@@ -1194,7 +1252,7 @@ __global__ void __launch_bounds__(kThreads, kRegistersBlocksPerSm)
                     }
                 }
                 h_rows[static_cast<std::size_t>(first + pass + lane) * Dm::kIntermediate + i] =
-                    Dm::swiglu(gl, ul);
+                    Dm::swiglu(scaled<F>(gl, factor_gate), scaled<F>(ul, factor_up));
             }
         }
     }
@@ -1264,6 +1322,7 @@ __global__ void __launch_bounds__(kThreads)
     const int job         = job_base + static_cast<int>(blockIdx.y);
     if (job >= *dispatch.job_count || (cpu_flags != nullptr && cpu_flags[job] != 0)) { return; }
     const int expert           = dispatch.jobs[job];
+    const float factor_down    = expert_factor<D>(source, expert, 2);
     const int tile             = static_cast<int>(blockIdx.x) * kTiles;
     const std::uint8_t* record = job_record(source, job_records, expert, job);
     const int first = dispatch.offsets[expert], count = dispatch.offsets[expert + 1] - first;
@@ -1311,7 +1370,7 @@ __global__ void __launch_bounds__(kThreads)
                         for (int c = 1; c < NC; ++c) {
                             if (c == c0) { value = v[r][c]; }
                         }
-                        packed[r] = canon::f32_to_bf16_rn(value);
+                        packed[r] = canon::f32_to_bf16_rn(scaled<D>(value, factor_down));
                     }
                     auto* dst = reinterpret_cast<std::uint16_t*>(outputs) +
                                 static_cast<std::size_t>(column) * Dm::kHidden + kDownRows * (tile + t_off) + mine;
@@ -1362,7 +1421,7 @@ __global__ void __launch_bounds__(kThreads)
                         }
                         reinterpret_cast<std::uint16_t*>(outputs)[static_cast<std::size_t>(column) * Dm::kHidden +
                                                                   kDownRows * tile + row0 + r] =
-                            canon::f32_to_bf16_rn(value);
+                            canon::f32_to_bf16_rn(scaled<D>(value, factor_down));
                     }
                 }
             }
@@ -1431,6 +1490,13 @@ void launch_down_format(QType down, const MoeDispatch& dispatch, const MoeExpert
             // Q8_0 records (Unsloth's Qwen4-35B-A3B Q8_0): built for that shape only, not Flash-Next's.
             if constexpr (std::is_same_v<Dm, Qwen4A3bDims>) {
                 run(std::integral_constant<QType, QType::GGML_Q8_0>{});
+                return;
+            }
+            break;
+        case QType::GGML_NVFP4:
+            // NVFP4 records (nvidia/Qwen4-35B-A3B-NVFP4 through llama.cpp's export): this shape only.
+            if constexpr (std::is_same_v<Dm, Qwen4A3bDims>) {
+                run(std::integral_constant<QType, QType::GGML_NVFP4>{});
                 return;
             }
             break;
@@ -1623,6 +1689,15 @@ void launch_pass(QType gate_up, QType down, int columns, const bf16* x, const Mo
             return;
         }
         require(false, "K-quant expert records are built for the [E, 2048, 512] shape only");
+        return;
+    case QType::GGML_NVFP4:
+        if constexpr (std::is_same_v<Dm, Qwen4A3bDims>) {
+            require(source.expert_scales != nullptr, "NVFP4 expert records need MoeExpertSource::expert_scales");
+            launch_pass_format<Dm, QType::GGML_NVFP4>(columns, down, x, dispatch, source, g, top_k, job_records, flags,
+                                                      base, jobs, h_rows, outputs, precast, stream);
+            return;
+        }
+        require(false, "NVFP4 expert records are built for the [E, 2048, 512] shape only");
         return;
     default: require(false, "unsupported gate/up format");
     }
@@ -2370,6 +2445,12 @@ bool qwen4_block_down_record(QType gate_up, QType down) noexcept {
     return g && d;
 }
 
+// NVFP4 records (gate/up and down both NVFP4, with per-expert factors): the Qwen4 [E, 2048, 512] shape only. CPU-served
+// misses take the factors from the miss service's host copy (CpuMissService::Layer::expert_scales).
+bool qwen4_nvfp4_record(QType gate_up, QType down) noexcept {
+    return gate_up == QType::GGML_NVFP4 && down == QType::GGML_NVFP4;
+}
+
 // The validated call of moe_experts_narrow for one instantiation, from its first launch on.
 template <class Dm>
 void narrow_shape_passes(const moe::RecordGeometry& geometry, const Tensor& x, const MoeDispatch& dispatch,
@@ -2510,10 +2591,16 @@ void moe_experts_narrow(moe::MoeShape shape, const Tensor& x, const MoeDispatch&
         require((qwen_gate_up_part(geometry.gate_up) &&
                  (geometry.down == QType::GGML_Q2_0 || geometry.down == QType::GGML_IQ4_NL)) ||
                     qwen4_q8_record(geometry.gate_up, geometry.down) ||
-                    qwen4_block_down_record(geometry.gate_up, geometry.down),
+                    qwen4_block_down_record(geometry.gate_up, geometry.down) ||
+                    qwen4_nvfp4_record(geometry.gate_up, geometry.down),
                 "the [E, 2048, 512] narrow route serves IQ2_S, IQ2_XXS, IQ1_M, Q2_0, IQ2_XS, IQ3_XXS, IQ3_S and IQ4_XS "
-                "gate/up parts with Q2_0 or IQ4_NL downs, Q8_0 records, and those or Q4_K, Q5_K or Q6_K gate/up with "
-                "IQ3_XXS, IQ3_S, IQ4_XS, Q4_K, Q5_K or Q6_K downs");
+                "gate/up parts with Q2_0 or IQ4_NL downs, Q8_0 records, those or Q4_K, Q5_K or Q6_K gate/up with "
+                "IQ3_XXS, IQ3_S, IQ4_XS, Q4_K, Q5_K or Q6_K downs, and NVFP4 records");
+        if (qwen4_nvfp4_record(geometry.gate_up, geometry.down)) {
+            require(source.expert_scales != nullptr &&
+                        reinterpret_cast<std::uintptr_t>(source.expert_scales) % 4 == 0,
+                    "NVFP4 expert records need the per-expert factors (MoeExpertSource::expert_scales)");
+        }
     }
     const Geometry g = device_geometry(geometry);
     require(dsv4 ? narrow_slices_fit<Dsv4Dims>(g) : narrow_slices_fit<Qwen4A3bDims>(g),

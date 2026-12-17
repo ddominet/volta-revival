@@ -29,8 +29,15 @@ struct Sub {
     int v[8]; // values 4w..4w+3 as signed bytes
     int m0, m1;
     float c;
-    float o; // the offset of an affine format (Q4_K, Q5_K): W = c m w - o; set by those decoders only
+    float o;  // the offset of an affine format (Q4_K, Q5_K): W = c m w - o; set by those decoders only
+    float c1; // a split-scale format's (NVFP4) scale of values 16-31; c then scales values 0-15 and m0 = m1 = 1
 };
+
+// Formats whose two 16-value halves keep separate FP32 scales (Sub::c, Sub::c1) instead of integer multipliers on
+// one scale: NVFP4, whose UE4M3 half scales differ by up to 2^17, so no int32 multiplier pair holds them exactly.
+// Their consumers accumulate the halves' exact integer dot products one after the other (sub_accumulate).
+template <QType F>
+inline constexpr bool kSplitHalves = F == QType::GGML_NVFP4;
 
 // Q4_K and Q5_K sub-blocks carry an offset (canonical_ggml.h step 4b): their consumers add it after the scale term.
 template <QType F>
@@ -364,6 +371,46 @@ struct ExpertFormat<QType::GGML_Q6_K> {
         return out;
     }
 #endif
+};
+
+// NVFP4 (ggml type 40: llama.cpp's export of a ModelOpt NVFP4 checkpoint, such as nvidia/Qwen4-35B-A3B-NVFP4):
+// 36 bytes per 64 values, four UE4M3 scales (one per 16 values), then four 8-byte blocks of E2M1 nibbles, in which
+// byte j holds values j (low nibble) and j + 8 (high nibble). The values are decoded doubled, as exact signed
+// bytes 0 +-1 +-2 +-3 +-4 +-6 +-8 +-12 (ggml's get_int_from_table_16 on a register table), so each half's FP32 scale
+// is half its UE4M3 value (nvfp4_scale_half; 0x7F, NaN, decodes as 0 like ggml). Sub-block s is half s & 1 of block
+// s >> 1: c scales its values 0-15, c1 values 16-31 (kSplitHalves). A row's blocks are 4-byte aligned (36-byte
+// blocks), so every load is a 4-byte word. The expert's per-matrix weight_scale_2 is not part of the record: the
+// kernels multiply each row's sum by it (MoeExpertSource::expert_scales).
+__device__ __forceinline__ float nvfp4_scale_half(std::uint32_t x) {
+    const std::uint32_t exponent = (x >> 3) & 0xF, mantissa = x & 7;
+    const float normal = __uint_as_float(((exponent + 119U) << 23) | (mantissa << 20));
+    const float value  = exponent == 0 ? static_cast<float>(mantissa) * 0.0009765625F : normal;
+    return x == 0x7F ? 0.0F : value;
+}
+
+template <>
+struct ExpertFormat<QType::GGML_NVFP4> {
+    using Table = ggml::Tables;
+    // Doubled E2M1 codes 0-15 as signed bytes: 0 1 2 3 | 4 6 8 12 | 0 -1 -2 -3 | -4 -6 -8 -12.
+    __device__ static Table table() { return Table{{0x03020100U, 0x0C080604U, 0xFDFEFF00U, 0xF4F8FAFCU}, nullptr}; }
+    __device__ static Sub decode(const std::uint8_t* row, int s, const Table& t) {
+        const auto* b             = reinterpret_cast<const std::uint32_t*>(row + (s >> 1) * 36);
+        const int h               = s & 1;
+        const std::uint32_t scale = b[0];
+        const std::uint32_t q0 = b[1 + 4 * h], q1 = b[2 + 4 * h], q2 = b[3 + 4 * h], q3 = b[4 + 4 * h];
+        const int2 a = ggml::iq4_lookup(static_cast<int>(q0), t.kv); // 16-value block 2h: values 0-3 | 8-11
+        const int2 c = ggml::iq4_lookup(static_cast<int>(q1), t.kv); //                     values 4-7 | 12-15
+        const int2 d = ggml::iq4_lookup(static_cast<int>(q2), t.kv); // block 2h + 1: values 16-19 | 24-27
+        const int2 e = ggml::iq4_lookup(static_cast<int>(q3), t.kv); //               values 20-23 | 28-31
+        Sub out;
+        out.v[0] = a.x, out.v[1] = c.x, out.v[2] = a.y, out.v[3] = c.y;
+        out.v[4] = d.x, out.v[5] = e.x, out.v[6] = d.y, out.v[7] = e.y;
+        out.m0 = out.m1 = 1;
+        out.c  = nvfp4_scale_half((scale >> (16 * h)) & 0xFFU);
+        out.c1 = nvfp4_scale_half((scale >> (16 * h + 8)) & 0xFFU);
+        out.o  = 0.0F;
+        return out;
+    }
 };
 
 // Formats whose Volta decode kernels take unsigned codes (ExpertFormat::decode_codes) and subtract 32 times each

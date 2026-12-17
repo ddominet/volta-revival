@@ -43,6 +43,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace ninfer::models::qwen4_exp::execution {
@@ -1494,6 +1495,7 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
                                 .zero_copy_misses = experts_.zero_copy_misses};
     source.precast_input   = moe_precast_input_;
     source.gate_up_variant = gate_up_variant(moe_gate_up_registers_);
+    source.expert_scales   = p.bank->expert_scales;
     if (!experts_.host_slots.empty()) { ops::set_host_slots(source, experts_.host_slots.at(layer)); }
     // A verification call's misses (ForwardExperts::cpu) or a prefill call's CPU share (prefill_cpu)
     // may go to the CPU miss service: the experts return before placing the CPU's outputs, and the
@@ -1767,7 +1769,29 @@ Tensor Forward::attention_rows(const AttentionParameters& p, const Tensor& x, st
     Tensor counts   = work_->alloc(DType::I32, {B});
     Tensor out      = work_->alloc(DType::BF16, {D, NH, B});
     const float scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(D)));
-    for (std::int32_t b = 0; b < B; ++b) {
+    // Every row in one launch per Op (each row's bits are its one-column call's): the rows share the
+    // slotted pool, and each reads its own table column and tail through batch.slot_ids.
+    static const bool rows_batched = [] {
+        const char* value = std::getenv("NINFER_QSA_ROWS");
+        return value == nullptr || std::string_view(value) != "0";
+    }();
+    const ops::QsaExecutionEnvelope rows_envelope{rows_->kv.max_visible_keys};
+    const bool batched = rows_batched && B > 1 && ops::qsa_select_blocks_rows_supported(B, rows_envelope);
+    if (batched) {
+        const PagedKVLayerView& layer = rows_->kv.layers.at(index);
+        const PagedKVBatchLayerView cache{layer.k_pages, layer.v_pages, layer.k_scale_pages, layer.v_scale_pages,
+                                          rows_->kv.block_tables, layer.head_dim, layer.num_kv_heads, layer.storage};
+        ops::kv_cache_append_rows(kn.view({D, KVH, 1, B}), v.view({D, KVH, 1, B}), batch.positions, batch.slot_ids,
+                                  cache, s);
+        Tensor pooled = rows_->kv.pooled.at(index);
+        ops::qsa_pool_keys_rows(ik, batch.positions, batch.block_start_rope, p.index_key_norm, geometry,
+                                rows_->kv.block_tables, batch.slot_ids, rows_->state.qsa_tails.at(index), pooled, s);
+        ops::qsa_select_blocks_rows(iq, batch.positions, rows_->kv.block_tables, batch.slot_ids, pooled, geometry,
+                                    rows_envelope, *work_, selected, counts, device_.execution_view());
+        ops::qsa_attention_rows(qn, batch.positions, selected, counts, {D, NH, KVH}, geometry, scale, layer,
+                                rows_->kv.block_tables, batch.slot_ids, *work_, out, device_.execution_view());
+    }
+    for (std::int32_t b = 0; b < B && !batched; ++b) {
         const auto slot               = static_cast<std::size_t>(batch.slots[static_cast<std::size_t>(b)]);
         const ForwardKV& kv           = rows_->slot_kv[slot];
         const PagedKVLayerView& cache = kv.layers.at(index);
@@ -1810,7 +1834,7 @@ void Forward::run_rows_verify_front(const ForwardRowsVerifyBatch& batch) {
     const auto B     = static_cast<std::int32_t>(batch.slots.size());
     const auto W     = batch.width;
     const auto slots = static_cast<std::int32_t>(rows_->slot_state.size());
-    bool distinct     = B >= 1 && W >= 1 && B <= kMaxForwardRows / std::max(W, 1);
+    bool distinct     = B >= 1 && W >= 1 && B <= kMaxForwardRows && B * W <= kMaxVerifyColumns;
     for (std::int32_t b = 0; distinct && b < B; ++b) {
         const std::int32_t slot = batch.slots[static_cast<std::size_t>(b)];
         distinct = slot >= 0 && slot < slots &&
@@ -2017,7 +2041,46 @@ Tensor Forward::attention_rows_verify(const AttentionParameters& p, const Tensor
     const std::int32_t top = dim(config_.qsa.budget / config_.qsa.compress_ratio);
     Tensor out = work_->alloc(DType::BF16, {D, NH, T});
     const float scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(D)));
-    for (std::int32_t row = 0; row < B; ++row) {
+    // Every row in one launch per Op (each row's bits are its own W-column call's): the rows' raw
+    // index keys stay in their own verify buffers, the pool reads the round's tail copies, and
+    // selection and attention read each column's slot (batch.column_slots).
+    static const bool rows_batched = [] {
+        const char* value = std::getenv("NINFER_QSA_ROWS");
+        return value == nullptr || std::string_view(value) != "0";
+    }();
+    const ops::QsaExecutionEnvelope rows_envelope{rows_->kv.max_visible_keys};
+    const bool batched = rows_batched && B > 1 && batch.column_slots.data != nullptr && T <= ops::kQsaRowsMax &&
+                         ops::qsa_select_blocks_rows_supported(T, rows_envelope);
+    if (batched) {
+        ops::QsaRowKeys raw{};
+        for (std::int32_t row = 0; row < B; ++row) {
+            Tensor ik_row   = batch.verify->qsa_keys[static_cast<std::size_t>(row)]; // [Di, W, layers]
+            Tensor ik_layer = ik_row.slice(2, static_cast<std::int32_t>(index), 1).view({ID, W});
+            Tensor iq_row   = iq.slice(2, row * W, W);
+            Tensor iqf      = iq_row.view({IH * ID, W});
+            Tensor* parts[] = {&iqf, &ik_layer};
+            ops::split_rows(index_rows.slice(1, row * W, W), parts, s);
+            raw.rows[row] = ik_layer.data;
+        }
+        const PagedKVLayerView& layer = rows_->kv.layers.at(index);
+        const PagedKVBatchLayerView cache{layer.k_pages, layer.v_pages, layer.k_scale_pages, layer.v_scale_pages,
+                                          rows_->kv.block_tables, layer.head_dim, layer.num_kv_heads, layer.storage};
+        ops::kv_cache_append_rows(kn.view({D, KVH, W, B}), v.view({D, KVH, W, B}), batch.positions, batch.slot_ids,
+                                  cache, s);
+        Tensor pooled = rows_->kv.pooled.at(index);
+        Tensor tails  = batch.verify->qsa_tails.at(index);
+        ops::qsa_pool_keys_rows_wide(raw, W, batch.positions, batch.rope_positions, batch.block_start_rope,
+                                     p.index_key_norm, geometry, rows_->kv.block_tables, batch.slot_ids, tails, pooled,
+                                     s);
+        ops::qsa_index_query(batch.rope_positions, p.index_query_norm, geometry, iq, s);
+        Tensor selected = work_->alloc(DType::I32, {top, T});
+        Tensor counts   = work_->alloc(DType::I32, {T});
+        ops::qsa_select_blocks_rows(iq, batch.positions, rows_->kv.block_tables, batch.column_slots, pooled, geometry,
+                                    rows_envelope, *work_, selected, counts, device_.execution_view());
+        ops::qsa_attention_rows(qn, batch.positions, selected, counts, {D, NH, KVH}, geometry, scale, layer,
+                                rows_->kv.block_tables, batch.column_slots, *work_, out, device_.execution_view());
+    }
+    for (std::int32_t row = 0; row < B && !batched; ++row) {
         const auto slot                = static_cast<std::size_t>(batch.slots[static_cast<std::size_t>(row)]);
         const ForwardKV& kv            = rows_->slot_kv[slot];
         const PagedKVLayerView& cache  = kv.layers.at(index);
@@ -2138,19 +2201,35 @@ Tensor Forward::mtp_attention(const MtpParameters& p, const Tensor& x, const Mtp
         ops::rmsnorm(q.view({D, NH * T}), p.query_norm, config_.rms_norm_eps, true, qn_rows, s);
     }
     ops::rope(call.rope_positions, dim(config_.rope.rotary_dim), config_.rope.theta, qn, kn, device_.execution_view());
-    ops::kv_cache_append(kn, v, call.positions, m.kv, s);
-    ops::qsa_pool_keys(ik, call.positions, call.rope_positions, call.block_start_rope, p.index_key_norm, geometry,
-                       kv_.block_table, tail, m.pooled, s);
-    ops::qsa_index_query(call.rope_positions, p.index_query_norm, geometry, iq, s);
     const std::int32_t top = dim(config_.qsa.budget / config_.qsa.compress_ratio);
     Tensor selected = work_->alloc(DType::I32, {top, T});
     Tensor counts   = work_->alloc(DType::I32, {T});
-    ops::qsa_select_blocks(iq, call.positions, kv_.block_table, m.pooled, geometry, {kv_.max_visible_keys}, *work_,
-                           selected, counts, device_.execution_view());
-    Tensor out = work_->alloc(DType::BF16, {D, NH, T});
-    ops::qsa_attention(qn, call.positions, selected, counts, {D, NH, KVH}, geometry,
-                       static_cast<float>(1.0 / std::sqrt(static_cast<double>(D))), m.kv, *work_, out,
-                       device_.execution_view());
+    Tensor out      = work_->alloc(DType::BF16, {D, NH, T});
+    const float attention_scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(D)));
+    if (call.row_slots.data != nullptr) {
+        // A batched drafting step: each row's column through its own slot's table and scratch tail
+        // (the slotted pool's planes are every slot's; mtp_->kv's own table is not read).
+        const PagedKVBatchLayerView cache{m.kv.k_pages, m.kv.v_pages, m.kv.k_scale_pages, m.kv.v_scale_pages,
+                                          rows_->kv.block_tables, m.kv.head_dim, m.kv.num_kv_heads, m.kv.storage};
+        ops::kv_cache_append_rows(kn.view({D, KVH, 1, T}), v.view({D, KVH, 1, T}), call.positions, call.row_slots,
+                                  cache, s);
+        ops::qsa_pool_keys_rows(ik, call.positions, call.block_start_rope, p.index_key_norm, geometry,
+                                rows_->kv.block_tables, call.row_slots, tail, m.pooled, s);
+        ops::qsa_index_query(call.rope_positions, p.index_query_norm, geometry, iq, s);
+        ops::qsa_select_blocks_rows(iq, call.positions, rows_->kv.block_tables, call.row_slots, m.pooled, geometry,
+                                    {rows_->kv.max_visible_keys}, *work_, selected, counts, device_.execution_view());
+        ops::qsa_attention_rows(qn, call.positions, selected, counts, {D, NH, KVH}, geometry, attention_scale, m.kv,
+                                rows_->kv.block_tables, call.row_slots, *work_, out, device_.execution_view());
+    } else {
+        ops::kv_cache_append(kn, v, call.positions, m.kv, s);
+        ops::qsa_pool_keys(ik, call.positions, call.rope_positions, call.block_start_rope, p.index_key_norm, geometry,
+                           kv_.block_table, tail, m.pooled, s);
+        ops::qsa_index_query(call.rope_positions, p.index_query_norm, geometry, iq, s);
+        ops::qsa_select_blocks(iq, call.positions, kv_.block_table, m.pooled, geometry, {kv_.max_visible_keys}, *work_,
+                               selected, counts, device_.execution_view());
+        ops::qsa_attention(qn, call.positions, selected, counts, {D, NH, KVH}, geometry, attention_scale, m.kv, *work_,
+                           out, device_.execution_view());
+    }
     ops::sigmoid_mul(gate, out, s);
     Tensor y = work_->alloc(DType::BF16, {H, T});
     project(out.view({QW, T}), p.output, y, *work_, s, ggml_decode_mma_);
@@ -2160,6 +2239,11 @@ Tensor Forward::mtp_attention(const MtpParameters& p, const Tensor& x, const Mtp
 void Forward::run_mtp(const MtpCall& call) {
     work_->reset();
     mtp_block(call);
+}
+
+bool Forward::mtp_rows_supported(std::int32_t rows) const {
+    return mtp_ && parameters_.mtp && rows_ && !rows_->slot_mtp.empty() && rows >= 1 && rows <= kMaxForwardRows &&
+           rows <= mtp_->ones.ne[1] && ops::qsa_select_blocks_rows_supported(rows, {rows_->kv.max_visible_keys});
 }
 
 void Forward::mtp_cells(const MtpChunk& chunk, const Tensor& residual) {
@@ -2216,9 +2300,14 @@ void Forward::mtp_block(const MtpCall& call) {
     const std::int32_t S = dim(config_.hc.streams);
     if (T <= 0 || call.residuals.ne[0] != W || call.residuals.ne[1] != T || call.positions.ne[0] != T ||
         call.rope_positions.ne[0] != T || call.rope_positions.ne[1] != 3 || call.block_start_rope.ne[0] != 3 ||
-        call.tail.data == nullptr || (!call.kv_only && (T != 1 || call.residual_out.data == nullptr ||
-                                                        call.drafts.data == nullptr)) ||
-        (call.probs.data != nullptr && (call.kv_only || call.probs.ne[0] != 1)) ||
+        call.tail.data == nullptr ||
+        (!call.kv_only && ((call.row_slots.data == nullptr ? T != 1 : !mtp_rows_supported(T)) ||
+                           call.residual_out.data == nullptr || call.drafts.data == nullptr ||
+                           call.drafts.numel() != T || call.residual_out.numel() != call.residuals.numel())) ||
+        (call.row_slots.data != nullptr && (call.kv_only || call.row_slots.numel() != T ||
+                                            call.block_start_rope.numel() != 3 * T || call.vision != nullptr ||
+                                            call.tap != nullptr)) ||
+        (call.probs.data != nullptr && (call.kv_only || call.probs.ne[0] != T)) ||
         T > mtp_->ones.ne[1]) {
         throw std::invalid_argument("Qwen4Exp forward: MTP call geometry is invalid");
     }

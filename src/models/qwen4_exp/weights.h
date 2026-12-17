@@ -58,6 +58,8 @@ struct MoeWeights {
     WeightId router, shared_score;
     WeightId shared_gate, shared_up, shared_down;
     WeightId experts; // ggml_expert_record_v1 bank, pinned host memory
+    // NVFP4 banks (ggml_rec_nvfp4_nvfp4): FP32 [E, 3] per-expert gate, up and down factors (weight_scale_2), device.
+    std::optional<WeightId> expert_scales;
 };
 
 // The dense instances' SwiGLU: down(SiLU(gate x) * up x). GGML projections in the text model, BF16

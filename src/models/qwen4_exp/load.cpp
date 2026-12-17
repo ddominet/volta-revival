@@ -78,6 +78,8 @@ public:
         return parameter(std::move(name), std::move(shape), {}, format);
     }
 
+    [[nodiscard]] bool contains(std::string_view name) const { return binder_.contains(name); }
+
     std::vector<PendingWeight> weights;
 
 private:
@@ -146,6 +148,10 @@ MoeWeights bind_moe(Bindings& b, const TextConfig& c, const std::string& prefix,
     out.experts = b.parameter(p + "experts", {e, h, c.moe->intermediate}, input,
                               std::nullopt, // the drafter's record format is checked once bound (Q2_0 or Q8_0)
                               drafter ? Residency::Device : partial ? Residency::File : Residency::Pinned);
+    // An NVFP4 bank's per-expert factors (tools/convert qwen4_exp: llama.cpp's export of a ModelOpt checkpoint).
+    if (!drafter && b.contains(p + "expert_scales")) {
+        out.expert_scales = b.direct(p + "expert_scales", {e, 3}, QType::FP32);
+    }
     return out;
 }
 
@@ -570,6 +576,24 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
     if (banks.empty()) {
         for (const auto& layer : p.weights.layers) {
             if (layer.moe) { banks.push_back(expert_bank(bound.at(layer.moe->experts.index), p.config)); }
+        }
+    }
+    {
+        std::size_t index = 0;
+        for (const auto& layer : p.weights.layers) {
+            if (!layer.moe) { continue; }
+            ExpertBank& bank = banks.at(index++);
+            if (layer.moe->expert_scales) {
+                const auto& view = bound.at(layer.moe->expert_scales->index).view;
+                if (view.parts.size() != 1 || !is_complete_weight(view) || view.parts.front().begin != 0) {
+                    throw ArtifactError("text: an NVFP4 bank's expert_scales must be one complete parent");
+                }
+                bank.expert_scales = reinterpret_cast<const float*>(view.parts.front().parent->data);
+            }
+            if ((bank.format == QType::GGML_REC_NVFP4_NVFP4) != (bank.expert_scales != nullptr)) {
+                throw ArtifactError("text: NVFP4 expert banks need per-expert factors (moe/expert_scales), and only they "
+                                    "take them");
+            }
         }
     }
     std::optional<ExpertBank> mtp_bank;

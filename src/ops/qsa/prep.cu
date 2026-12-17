@@ -143,6 +143,117 @@ __global__ void __launch_bounds__(32) tail_kernel(const bf16* __restrict__ raw,
     }
 }
 
+// Several sequences, one column each (qsa_pool_keys_rows): one warp per row b, at position
+// positions[b], through slot rows[b]'s table and tail. It is the one-column pool_kernel then
+// tail_kernel: a position that completes a block pools it from the old tail (positions q < p come
+// from the tail, column q % R, the RoPE of the block start from block_rope[3 b ..]); any other
+// position only stores its raw key into the tail at column p % R.
+__global__ void __launch_bounds__(128)
+    pool_rows_kernel(const bf16* __restrict__ raw, const std::int32_t* __restrict__ positions,
+                     const std::int32_t* __restrict__ rope, const std::int32_t* __restrict__ block_rope,
+                     const bf16* __restrict__ weight, const std::int32_t* __restrict__ tables,
+                     std::int64_t table_stride, const std::int32_t* __restrict__ rows,
+                     bf16* __restrict__ tails, bf16* __restrict__ pooled, int columns, bool unit_offset,
+                     float eps, QsaRopeTable table_rope) {
+    const int lane = threadIdx.x & 31;
+    const int b    = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (b >= columns) { return; }
+    const int slot      = rows[b];
+    const int p         = positions[b];
+    const bf16* key     = raw + static_cast<std::int64_t>(b) * kDi;
+    bf16* tail          = tails + static_cast<std::int64_t>(slot) * (kR - 1) * kDi;
+    if ((p + 1) % kR != 0) {
+        bf16* target = tail + static_cast<std::int64_t>(p % kR) * kDi;
+#pragma unroll
+        for (int e = 0; e < 4; ++e) { target[lane + 32 * e] = key[lane + 32 * e]; }
+        return;
+    }
+    const int first = p - kR + 1;
+    float x[4]      = {0.0F, 0.0F, 0.0F, 0.0F};
+#pragma unroll
+    for (int j = 0; j < kR; ++j) {
+        const int q        = first + j;
+        const bf16* source = q >= p ? key : tail + static_cast<std::int64_t>(q % kR) * kDi;
+#pragma unroll
+        for (int e = 0; e < 4; ++e) { x[e] += __bfloat162float(source[lane + 32 * e]); }
+    }
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        x[e] = __bfloat162float(__float2bfloat16_rn(x[e] * (1.0F / static_cast<float>(kR))));
+    }
+    // kR > 1, so the block start lies before p: its RoPE is the row's block_rope.
+    norm_rotate(x, weight, unit_offset, eps, block_rope + 3 * b, 1, table_rope, lane);
+    const std::int32_t* table = tables + slot * table_stride;
+    const int page   = paged_kv_physical_page(table, first);
+    bf16* block_base = pooled + static_cast<std::int64_t>(kSlot) * kPagedKVPageSize * page +
+                       static_cast<std::int64_t>(kSlot) * (first & kPagedKVPageMask);
+#pragma unroll
+    for (int e = 0; e < 4; ++e) { block_base[lane + 32 * e] = __float2bfloat16_rn(x[e]); }
+}
+
+// Several rows of W consecutive columns each (qsa_pool_keys_rows_wide, a batched verification):
+// one warp per column c = b * W + t, row b's raw keys at raw.rows[b] ([Di, W]), its tail at
+// tails + b * (R - 1) * Di, its table through slot rows[b]. Row b's columns are pool_kernel's of a
+// W-column call of that row.
+__global__ void __launch_bounds__(128)
+    pool_wide_kernel(QsaRowKeys raw, const std::int32_t* __restrict__ positions,
+                     const std::int32_t* __restrict__ rope, const std::int32_t* __restrict__ block_rope,
+                     const bf16* __restrict__ weight, const std::int32_t* __restrict__ tables,
+                     std::int64_t table_stride, const std::int32_t* __restrict__ rows,
+                     const bf16* __restrict__ tails, bf16* __restrict__ pooled, int width, int columns,
+                     bool unit_offset, float eps, QsaRopeTable table_rope) {
+    const int lane = threadIdx.x & 31;
+    const int c    = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (c >= columns) { return; }
+    const int b = c / width, t = c % width;
+    const int start = positions[b * width];
+    const int p     = start + t;
+    if ((p + 1) % kR != 0) { return; }
+    const bf16* row_raw  = static_cast<const bf16*>(raw.rows[b]);
+    const bf16* tail     = tails + static_cast<std::int64_t>(b) * (kR - 1) * kDi;
+    const int first = p - kR + 1;
+    float x[4]      = {0.0F, 0.0F, 0.0F, 0.0F};
+#pragma unroll
+    for (int j = 0; j < kR; ++j) {
+        const int q        = first + j;
+        const bf16* source = q >= start ? row_raw + static_cast<std::int64_t>(t - (p - q)) * kDi
+                                        : tail + static_cast<std::int64_t>(q % kR) * kDi;
+#pragma unroll
+        for (int e = 0; e < 4; ++e) { x[e] += __bfloat162float(source[lane + 32 * e]); }
+    }
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        x[e] = __bfloat162float(__float2bfloat16_rn(x[e] * (1.0F / static_cast<float>(kR))));
+    }
+    const std::int32_t* rope_at = first >= start ? rope + (c - (p - first)) : block_rope + 3 * b;
+    const std::int64_t stride   = first >= start ? columns : 1;
+    norm_rotate(x, weight, unit_offset, eps, rope_at, stride, table_rope, lane);
+    const std::int32_t* table = tables + rows[b] * table_stride;
+    const int page   = paged_kv_physical_page(table, first);
+    bf16* block_base = pooled + static_cast<std::int64_t>(kSlot) * kPagedKVPageSize * page +
+                       static_cast<std::int64_t>(kSlot) * (first & kPagedKVPageMask);
+#pragma unroll
+    for (int e = 0; e < 4; ++e) { block_base[lane + 32 * e] = __float2bfloat16_rn(x[e]); }
+}
+
+// One warp per row: tail_kernel of the row's W-column call.
+__global__ void __launch_bounds__(32) tail_wide_kernel(QsaRowKeys raw, const std::int32_t* __restrict__ positions,
+                                                       int width, bf16* __restrict__ tails) {
+    const int lane  = threadIdx.x, b = blockIdx.x;
+    const bf16* row_raw = static_cast<const bf16*>(raw.rows[b]);
+    bf16* tail      = tails + static_cast<std::int64_t>(b) * (kR - 1) * kDi;
+    const int start = positions[b * width];
+    const int last  = start + width - 1;
+    const int base  = last - last % kR;
+    const int end   = min(last, base + kR - 2);
+    for (int q = max(base, start); q <= end; ++q) {
+        const bf16* source = row_raw + static_cast<std::int64_t>(q - start) * kDi;
+        bf16* target       = tail + static_cast<std::int64_t>(q % kR) * kDi;
+#pragma unroll
+        for (int e = 0; e < 4; ++e) { target[lane + 32 * e] = source[lane + 32 * e]; }
+    }
+}
+
 // One warp per layer: the tail after the first commit[0] of the recorded columns (Infernix
 // a3edb450 src/ops/qsa/qsa.cu commit_tail_kernel, one sequence).
 __global__ void __launch_bounds__(32) commit_tail_kernel(const bf16* __restrict__ raw,
@@ -221,6 +332,41 @@ void qsa_pool_keys_launch(const Tensor& raw_keys, const Tensor& positions,
                                       static_cast<const std::int32_t*>(positions.data), columns,
                                       static_cast<bf16*>(tail.data));
     check_launch("pool tail");
+}
+
+void qsa_pool_keys_rows_launch(const Tensor& raw_keys, const Tensor& positions,
+                               const Tensor& block_start_rope, const Tensor& norm_weight,
+                               const QsaIndexerGeometry& geometry, const Tensor& block_tables,
+                               const Tensor& rows, Tensor& tails, Tensor& pooled_pages,
+                               cudaStream_t stream) {
+    const int columns = raw_keys.ne[1];
+    pool_rows_kernel<<<(columns + 3) / 4, 128, 0, stream>>>(
+        static_cast<const bf16*>(raw_keys.data), static_cast<const std::int32_t*>(positions.data),
+        nullptr, static_cast<const std::int32_t*>(block_start_rope.data),
+        static_cast<const bf16*>(norm_weight.data), static_cast<const std::int32_t*>(block_tables.data),
+        block_tables.ne[0], static_cast<const std::int32_t*>(rows.data), static_cast<bf16*>(tails.data),
+        static_cast<bf16*>(pooled_pages.data), columns, geometry.unit_offset_norm, geometry.eps,
+        qsa_rope_table(geometry));
+    check_launch("pool keys rows");
+}
+
+void qsa_pool_keys_rows_wide_launch(const QsaRowKeys& raw, std::int32_t rows_count, std::int32_t width,
+                                    const Tensor& positions, const Tensor& rope_positions,
+                                    const Tensor& block_start_rope, const Tensor& norm_weight,
+                                    const QsaIndexerGeometry& geometry, const Tensor& block_tables,
+                                    const Tensor& rows, Tensor& tails, Tensor& pooled_pages, cudaStream_t stream) {
+    const int columns = rows_count * width;
+    pool_wide_kernel<<<(columns + 3) / 4, 128, 0, stream>>>(
+        raw, static_cast<const std::int32_t*>(positions.data), static_cast<const std::int32_t*>(rope_positions.data),
+        static_cast<const std::int32_t*>(block_start_rope.data), static_cast<const bf16*>(norm_weight.data),
+        static_cast<const std::int32_t*>(block_tables.data), block_tables.ne[0],
+        static_cast<const std::int32_t*>(rows.data), static_cast<const bf16*>(tails.data),
+        static_cast<bf16*>(pooled_pages.data), width, columns, geometry.unit_offset_norm, geometry.eps,
+        qsa_rope_table(geometry));
+    check_launch("pool keys rows wide");
+    tail_wide_kernel<<<rows_count, 32, 0, stream>>>(raw, static_cast<const std::int32_t*>(positions.data), width,
+                                                    static_cast<bf16*>(tails.data));
+    check_launch("pool tail rows wide");
 }
 
 } // namespace ninfer::ops::detail

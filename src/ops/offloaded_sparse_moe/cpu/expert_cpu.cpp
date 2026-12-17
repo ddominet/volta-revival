@@ -307,6 +307,26 @@ ExpertSub q6_k(const std::uint8_t* b, int ib) {
     return out;
 }
 
+// NVFP4, 36 bytes per 64 values: four UE4M3 scales (one per 16 values), then four 8-byte groups of E2M1 nibbles, in
+// which byte j holds values j (low nibble) and j + 8 (high nibble) of its 16. Half h of the block: groups 2h and
+// 2h + 1, decoded doubled (|w| <= 12) with half of each group's scale.
+constexpr std::int8_t kNvfp4Doubled[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+
+ExpertSub nvfp4(const std::uint8_t* b, int h) {
+    ExpertSub out{};
+    for (int g = 0; g < 2; ++g) {
+        const std::uint8_t* q = b + 4 + 8 * (2 * h + g);
+        for (int j = 0; j < 8; ++j) {
+            out.w[16 * g + j]     = kNvfp4Doubled[q[j] & 0xF];
+            out.w[16 * g + j + 8] = kNvfp4Doubled[q[j] >> 4];
+        }
+    }
+    out.m[0] = out.m[1] = 1;
+    out.c               = nvfp4_scale_half(b[2 * h]);
+    out.c1              = nvfp4_scale_half(b[2 * h + 1]);
+    return out;
+}
+
 } // namespace
 
 ExpertSub decode_sub(QType format, const std::uint8_t* row, int s) {
@@ -324,6 +344,7 @@ ExpertSub decode_sub(QType format, const std::uint8_t* row, int s) {
     case QType::GGML_Q4_K: return q4_k(row + static_cast<std::size_t>(s / 8) * 144, s % 8);
     case QType::GGML_Q5_K: return q5_k(row + static_cast<std::size_t>(s / 8) * 176, s % 8);
     case QType::GGML_Q6_K: return q6_k(row + static_cast<std::size_t>(s / 8) * 210, s % 8);
+    case QType::GGML_NVFP4: return nvfp4(row + static_cast<std::size_t>(s / 2) * 36, s % 2);
     default: throw std::invalid_argument("offloaded_sparse_moe: not an expert block format");
     }
 }
@@ -343,9 +364,14 @@ void row_values_scalar(QType format, const std::uint8_t* matrix, std::size_t row
                 const std::int8_t* q = acts[c].q + canon::kA8Values * s;
                 std::int32_t half[2] = {0, 0};
                 for (int j = 0; j < 32; ++j) { half[j / 16] += sub.w[j] * q[j]; }
-                const std::int32_t p = sub.m[0] * half[0] + sub.m[1] * half[1];
-                float& lane          = partial[c][s % canon::kLanes];
-                lane                 = canon::accumulate(lane, sub.c, acts[c].d[s], p);
+                float& lane = partial[c][s % canon::kLanes];
+                if (is_split_format(format)) {
+                    lane = canon::accumulate(canon::accumulate(lane, sub.c, acts[c].d[s], half[0]), sub.c1,
+                                             acts[c].d[s], half[1]);
+                } else {
+                    const std::int32_t p = sub.m[0] * half[0] + sub.m[1] * half[1];
+                    lane                 = canon::accumulate(lane, sub.c, acts[c].d[s], p);
+                }
                 if (is_affine_format(format)) {
                     std::int32_t sum = 0;
                     for (int j = 0; j < 32; ++j) { sum += q[j]; }
@@ -382,13 +408,19 @@ void quantize_f32(const float* x, int k, std::int8_t* q, float* d) {
 }
 
 void gate_up_unit(CpuIsa isa, const RecordGeometry& geometry, const std::uint8_t* record, const A8Act* x,
-                  int ncols, int u, std::int8_t* const* hq, float* const* hd) {
+                  int ncols, int u, std::int8_t* const* hq, float* const* hd, const float* factors) {
     float gate[kUnitRows * kMaxColumns];
     float up[kUnitRows * kMaxColumns];
     const int r0 = kUnitRows * u, r1 = r0 + kUnitRows;
     row_values(isa, geometry.gate_up, record, geometry.gate_up_row_bytes, geometry.hidden, r0, r1, x, ncols, gate);
     row_values(isa, geometry.gate_up, record + geometry.up_offset, geometry.gate_up_row_bytes, geometry.hidden, r0,
                r1, x, ncols, up);
+    if (factors != nullptr) {
+        for (int i = 0; i < kUnitRows * ncols; ++i) {
+            gate[i] = canon::mul_rn(gate[i], factors[0]);
+            up[i]   = canon::mul_rn(up[i], factors[1]);
+        }
+    }
     for (int c = 0; c < ncols; ++c) {
         float h[kUnitRows];
         for (int i = 0; i < kUnitRows; ++i) {
@@ -399,7 +431,7 @@ void gate_up_unit(CpuIsa isa, const RecordGeometry& geometry, const std::uint8_t
 }
 
 void down_rows(CpuIsa isa, const RecordGeometry& geometry, const std::uint8_t* record, const A8Act* h, int ncols,
-               int r0, int r1, std::uint16_t* const* y) {
+               int r0, int r1, std::uint16_t* const* y, const float* factors) {
     constexpr int kChunk = 16;
     float values[kChunk * kMaxColumns];
     for (int r = r0; r < r1; r += kChunk) {
@@ -408,7 +440,8 @@ void down_rows(CpuIsa isa, const RecordGeometry& geometry, const std::uint8_t* r
                    r, e, h, ncols, values);
         for (int i = r; i < e; ++i) {
             for (int c = 0; c < ncols; ++c) {
-                y[c][i] = canon::f32_to_bf16_rn(values[static_cast<std::size_t>(i - r) * ncols + c]);
+                const float v = values[static_cast<std::size_t>(i - r) * ncols + c];
+                y[c][i]       = canon::f32_to_bf16_rn(factors != nullptr ? canon::mul_rn(v, factors[2]) : v);
             }
         }
     }
@@ -524,11 +557,15 @@ void expert_forward_cpu(CpuIsa isa, QType format, const std::uint8_t* record, in
 }
 
 void expert_forward_cpu(CpuIsa isa, QType format, MoeShape shape, const std::uint8_t* record, int ncols,
-                        const std::uint16_t* const* x, std::uint16_t* const* y) {
+                        const std::uint16_t* const* x, std::uint16_t* const* y, const float* factors) {
     detail::require_expert_job("offloaded_sparse_moe", record, ncols, x, y);
     if (!cpu_isa_supported(isa)) { throw std::invalid_argument("offloaded_sparse_moe: unsupported CPU ISA"); }
     const RecordGeometry geometry = record_geometry(format, shape);
     detail::require_cpu_shape(geometry);
+    if (detail::is_split_format(geometry.gate_up) != (factors != nullptr)) {
+        throw std::invalid_argument("offloaded_sparse_moe: NVFP4 records need the expert's factors, and only they "
+                                    "take them");
+    }
     const int hidden = geometry.hidden, intermediate = geometry.intermediate;
     const int x_groups = hidden / canon::kA8Values, h_groups = intermediate / canon::kA8Values;
     std::vector<std::int8_t> xq(static_cast<std::size_t>(ncols) * hidden);
@@ -548,9 +585,9 @@ void expert_forward_cpu(CpuIsa isa, QType format, MoeShape shape, const std::uin
         ha[c]     = {hq_ptr[c], hd_ptr[c]};
     }
     for (int u = 0; u < intermediate / detail::kUnitRows; ++u) {
-        detail::gate_up_unit(isa, geometry, record, xa, ncols, u, hq_ptr, hd_ptr);
+        detail::gate_up_unit(isa, geometry, record, xa, ncols, u, hq_ptr, hd_ptr, factors);
     }
-    detail::down_rows(isa, geometry, record, ha, ncols, 0, hidden, y);
+    detail::down_rows(isa, geometry, record, ha, ncols, 0, hidden, y, factors);
 }
 
 } // namespace ninfer::ops::offloaded_moe

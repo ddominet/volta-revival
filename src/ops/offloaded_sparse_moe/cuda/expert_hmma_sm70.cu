@@ -47,6 +47,16 @@ static int marlin_columns() {
     return columns;
 }
 
+// NVFP4 records on the warp kernels (marlin::nvfp4_*): on by default; NINFER_SM70_MOE_EXPERT_NVFP4=0 keeps NVFP4 on the
+// narrow dp4a kernels at every width (the canonical A8 route).
+static bool nvfp4_enabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("NINFER_SM70_MOE_EXPERT_NVFP4");
+        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
+
 static bool q8_warp_enabled() {
     static const bool enabled = [] {
         const char* value = std::getenv("NINFER_SM70_MOE_EXPERT_Q8_WARP");
@@ -87,6 +97,25 @@ static bool q6_mma256_enabled() {
     return enabled;
 }
 
+// The role-split 128 x 128 NVFP4 kernels (expert_hmma_sm70_nvfp4_rs.cuh) for wide NVFP4 calls: on unless
+// NINFER_SM70_MOE_NVFP4_RS=0 (then NVFP4 stays on the warp kernels at every width).
+static bool nvfp4_rs_enabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("NINFER_SM70_MOE_NVFP4_RS");
+        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
+
+// Measurement only: NINFER_NVFP4_RS_PROBE=1 skips the NVFP4 role-split kernels' weight decode, 2 their HMMA.
+static int nvfp4_rs_probe() {
+    static const int probe = [] {
+        const char* value = std::getenv("NINFER_NVFP4_RS_PROBE");
+        return value == nullptr ? 0 : std::atoi(value);
+    }();
+    return probe;
+}
+
 // The role-split 128 x 128 Q6_K kernels (expert_hmma_sm70_q6_rs.cuh): on unless NINFER_SM70_MOE_Q6_RS=0.
 static bool q6_rs_enabled() {
     static const bool on = [] {
@@ -115,6 +144,9 @@ static int q6_rs_min_columns() {
 }
 
 bool serves(QType gate_up, QType down) noexcept {
+    if (gate_up == QType::GGML_NVFP4 || down == QType::GGML_NVFP4) {
+        return gate_up == QType::GGML_NVFP4 && down == QType::GGML_NVFP4 && nvfp4_enabled();
+    }
     const bool g = gate_up == QType::GGML_Q8_0 || gate_up == QType::GGML_Q4_K || gate_up == QType::GGML_Q5_K ||
                    gate_up == QType::GGML_Q6_K;
     const bool d = down == QType::GGML_Q8_0 || down == QType::GGML_Q5_K || down == QType::GGML_Q6_K;
@@ -141,7 +173,11 @@ constexpr int kDownRows     = 64;
 
 // Bytes of one 256-value super-block of a format (Q8_0: eight 34-byte blocks).
 template <QType F>
-constexpr int kSuperBytes = F == QType::GGML_Q8_0 ? 272 : F == QType::GGML_Q4_K ? 144 : F == QType::GGML_Q5_K ? 176 : 210;
+constexpr int kSuperBytes = F == QType::GGML_NVFP4 ? 144 // four 36-byte NVFP4 blocks
+                            : F == QType::GGML_Q8_0  ? 272
+                            : F == QType::GGML_Q4_K  ? 144
+                            : F == QType::GGML_Q5_K  ? 176
+                                                     : 210;
 
 // The shared memory of a tile of Rows weight rows: the raw record bytes (RawBytes, plus a word the Q8_0 decoder may
 // read past the last row), the FP16 weight step (Rows x kLd) and activation step (kPassCols x kLd). The FP32 result
@@ -1645,6 +1681,22 @@ __global__ void __launch_bounds__(kThreads, 1)
 }
 
 #include "ops/offloaded_sparse_moe/cuda/expert_hmma_sm70_q6_rs.cuh"
+#include "ops/offloaded_sparse_moe/cuda/expert_hmma_sm70_nvfp4_rs.cuh"
+
+// The NVFP4 role-split kernels' shared memory (above 48 KiB) and carveout, once per instantiation and device: each
+// instantiation has its own lambda type, so configure_cuda_device_once keeps one record a kernel.
+template <bool GateUp, bool XBf16, int Probe>
+void nvfp4_rs_configure() {
+    configure_cuda_device_once([] {
+        const void* kernel = reinterpret_cast<const void*>(nvfp4_rs_kernel<GateUp, XBf16, Probe>);
+        cudaError_t e      = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kNvRsSmem);
+        if (e == cudaSuccess) {
+            e = cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                     cudaSharedmemCarveoutMaxShared);
+        }
+        return e;
+    });
+}
 
 template <bool PrecastX, bool Fp16HRows>
 __global__ void __launch_bounds__(kThreads, 2)
@@ -2234,16 +2286,114 @@ __device__ __forceinline__ void q8_mma(const std::uint8_t* gate, const std::uint
     }
 }
 
+// NVFP4 (four 36-byte blocks a 256-value super-block): quad pair q's block q, its four UE4M3 scale bytes and eight words
+// of E2M1 nibbles (36-byte blocks are 4-byte aligned: nine 4-byte loads). Word t holds 16-value block j = t / 2's
+// values 4 (t & 1) .. + 3 in its low nibbles and the same + 8 in its high nibbles.
+struct Nvfp4Raw {
+    std::uint32_t scale, w[8];
+};
+__device__ __forceinline__ Nvfp4Raw nvfp4_load(const std::uint8_t* b, int q) {
+    const auto* p = reinterpret_cast<const std::uint32_t*>(b + 36 * q);
+    Nvfp4Raw r;
+    r.scale = __ldg(p);
+#pragma unroll
+    for (int t = 0; t < 8; ++t) { r.w[t] = __ldg(p + 1 + t); }
+    return r;
+}
+
+// The FP16 high bytes of the 16 E2M1 values (their low bytes are zero): 0 0.5 1 1.5 2 3 4 6, then the negatives.
+__device__ __forceinline__ void nvfp4_table(std::uint32_t (&t)[4]) {
+    t[0] = 0x3E3C3800U;
+    t[1] = 0x46444240U;
+    t[2] = 0xBEBCB880U;
+    t[3] = 0xC6C4C2C0U;
+}
+
+// Scale byte j of the block as an FP16 pair (the UE4M3 value, exact in binary16; 0x7F decodes as 0 like ggml).
+__device__ __forceinline__ __half2 nvfp4_c(std::uint32_t scale, int j) {
+    return __float2half2_rn(2.0F * device::nvfp4_scale_half((scale >> (8 * j)) & 0xFFU));
+}
+
+// Four high bytes as two FP16 pairs times c: A[row][k .. k + 3] of a fragment. Each E2M1 value times a UE4M3 scale is
+// exact in binary16 (at most 5 significant bits, 2^-10 .. 2688).
+__device__ __forceinline__ void nvfp4_to_a(std::uint32_t high_bytes, __half2 c, std::uint32_t& a0, std::uint32_t& a1) {
+    const std::uint32_t lo = __byte_perm(high_bytes, 0U, 0x1404U);
+    const std::uint32_t hi = __byte_perm(high_bytes, 0U, 0x3424U);
+    a0 = h2_bits(__hmul2(*reinterpret_cast<const __half2*>(&lo), c));
+    a1 = h2_bits(__hmul2(*reinterpret_cast<const __half2*>(&hi), c));
+}
+
+// Block q's 64 values multiplied into acc[group] (and with Up the up row's into acc_up: each activation fragment
+// read feeds both products).
+template <int Groups, bool Up>
+__device__ __forceinline__ void nvfp4_mma_rows(const Nvfp4Raw& rg, const Nvfp4Raw* ru, int q, const __half* xs, int ld,
+                                               int xk, int r8, int groups, float (&acc)[Groups][8],
+                                               float (*acc_up)[8]) {
+    std::uint32_t table[4];
+    nvfp4_table(table);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const __half2 cg = nvfp4_c(rg.scale, j);
+        __half2 cu;
+        if constexpr (Up) { cu = nvfp4_c(ru->scale, j); }
+#pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            const int t     = 2 * j + sub;
+            const int2 hg   = ggml::iq4_lookup(static_cast<int>(rg.w[t]), table); // .x low nibbles, .y high
+            int2 hu         = make_int2(0, 0);
+            if constexpr (Up) { hu = ggml::iq4_lookup(static_cast<int>(ru->w[t]), table); }
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                std::uint32_t a0, a1, u0 = 0, u1 = 0;
+                nvfp4_to_a(static_cast<std::uint32_t>(half == 0 ? hg.x : hg.y), cg, a0, a1);
+                if constexpr (Up) { nvfp4_to_a(static_cast<std::uint32_t>(half == 0 ? hu.x : hu.y), cu, u0, u1); }
+                const int k = xk + 64 * q + 16 * j + 4 * sub + 8 * half;
+#pragma unroll
+                for (int g = 0; g < Groups; ++g) {
+                    if (g < groups) {
+                        const uint2 bv = *reinterpret_cast<const uint2*>(xs + (8 * g + r8) * ld + k);
+                        mma(acc[g], a0, a1, bv.x, bv.y);
+                        if constexpr (Up) { mma(acc_up[g], u0, u1, bv.x, bv.y); }
+                    }
+                }
+            }
+        }
+    }
+}
+
 template <QType D>
-using DownRaw = std::conditional_t<D == QType::GGML_Q6_K, Q6Raw, KqRaw<D>>;
+using DownRaw = std::conditional_t<D == QType::GGML_Q6_K, Q6Raw,
+                                   std::conditional_t<D == QType::GGML_NVFP4, Nvfp4Raw, KqRaw<D>>>;
 template <QType D>
 __device__ __forceinline__ DownRaw<D> down_load(const std::uint8_t* b, int q) {
-    if constexpr (D == QType::GGML_Q6_K) { return q6_load(b, q); } else { return kq_load<D>(b, q); }
+    if constexpr (D == QType::GGML_Q6_K) {
+        return q6_load(b, q);
+    } else if constexpr (D == QType::GGML_NVFP4) {
+        return nvfp4_load(b, q);
+    } else {
+        return kq_load<D>(b, q);
+    }
 }
 template <QType D, int Groups>
 __device__ __forceinline__ void down_mma(const DownRaw<D>& r, int q, const __half* xs, int ld, int xk, int r8,
                                          int groups, float (&acc)[Groups][8]) {
-    if constexpr (D == QType::GGML_Q6_K) { q6_mma(r, q, xs, ld, xk, r8, groups, acc); } else { kq_mma<D>(r, q, xs, ld, xk, r8, groups, acc); }
+    if constexpr (D == QType::GGML_Q6_K) {
+        q6_mma(r, q, xs, ld, xk, r8, groups, acc);
+    } else if constexpr (D == QType::GGML_NVFP4) {
+        nvfp4_mma_rows<Groups, false>(r, nullptr, q, xs, ld, xk, r8, groups, acc, nullptr);
+    } else {
+        kq_mma<D>(r, q, xs, ld, xk, r8, groups, acc);
+    }
+}
+
+// The expert's per-matrix factor (MoeExpertSource::expert_scales: 0 gate, 1 up, 2 down) for NVFP4, else 1 (unused).
+template <QType F>
+__device__ __forceinline__ float expert_factor(const MoeExpertSource& source, int expert, int part) {
+    if constexpr (F == QType::GGML_NVFP4) {
+        return __ldg(source.expert_scales + 3 * expert + part);
+    } else {
+        return 1.0F;
+    }
 }
 
 // Adds the four quad pairs' partial sums (lanes 4 and 8 apart hold the same outputs), in a fixed order.
@@ -2362,6 +2512,8 @@ __global__ void __launch_bounds__(kThreads, 2)
         } else {
             if constexpr (F == QType::GGML_Q6_K) {
                 q6_mma2<kGroups>(raw_g, raw_u, q, xs, kXLd, xk, r8, groups, acc_g, acc_u);
+            } else if constexpr (F == QType::GGML_NVFP4) {
+                nvfp4_mma_rows<kGroups, true>(raw_g, &raw_u, q, xs, kXLd, xk, r8, groups, acc_g, acc_u);
             } else {
                 kq_mma2<F, kGroups>(raw_g, raw_u, q, xs, kXLd, xk, r8, groups, acc_g, acc_u);
             }
@@ -2371,6 +2523,7 @@ __global__ void __launch_bounds__(kThreads, 2)
     }
     reduce(acc_g);
     reduce(acc_u);
+    const float factor_g = expert_factor<F>(source, expert, 0), factor_u = expert_factor<F>(source, expert, 1);
 #pragma unroll
     for (int gi = 0; gi < kGroups; ++gi) {
         if (gi >= groups) { continue; }
@@ -2380,8 +2533,10 @@ __global__ void __launch_bounds__(kThreads, 2)
             const int row = (lane & 1) + (i & 2) + 4 * (lane >> 4);
             const int col = 8 * gi + (i & 4) + (lane & 2) + (i & 1);
             if (col < count) {
+                const float gv = F == QType::GGML_NVFP4 ? __fmul_rn(acc_g[gi][i], factor_g) : acc_g[gi][i];
+                const float uv = F == QType::GGML_NVFP4 ? __fmul_rn(acc_u[gi][i], factor_u) : acc_u[gi][i];
                 h_rows[static_cast<std::size_t>(first + col) * kIntermediate + u0 + row] =
-                    canon::swiglu_f32(acc_g[gi][i], acc_u[gi][i]);
+                    canon::swiglu_f32(gv, uv);
             }
         }
     }
@@ -2424,6 +2579,7 @@ __global__ void __launch_bounds__(kThreads, 2)
     const auto at = [&](int step) { return rows + static_cast<std::size_t>(step / kSupers) * kRows * kRowB +
                                            (step % kSupers) * kSuperBytes<D>; };
     float acc[(Cols / 8)][8] = {};
+    const float factor_d = expert_factor<D>(source, expert, 2);
     DownRaw<D> raw;
     if constexpr (D != QType::GGML_Q8_0) { raw = down_load<D>(at(0), q); }
 #pragma unroll 1
@@ -2449,8 +2605,9 @@ __global__ void __launch_bounds__(kThreads, 2)
                 const int col = 8 * gi + (i & 4) + (lane & 2) + (i & 1);
                 if (col < count) {
                     const int column = dispatch.entries[first + col];
+                    const float value = D == QType::GGML_NVFP4 ? __fmul_rn(acc[gi][i], factor_d) : acc[gi][i];
                     reinterpret_cast<std::uint16_t*>(outputs)[static_cast<std::size_t>(column) * kHidden + r] =
-                        canon::f32_to_bf16_rn(acc[gi][i]);
+                        canon::f32_to_bf16_rn(value);
                 }
             }
         }
@@ -2526,12 +2683,23 @@ void experts_qwen4_a3b(QType gate_up, QType down, const __nv_bfloat16* x, const 
     // Q6_K takes the 128-column 2-CTA/SM block HMMA kernels when average columns/expert is high enough
     // to amortize 128-column tiles; narrower calls stay on marlin without launching an empty wide grid.
     const bool q6_use_wide = q6_wide && columns * top_k > 40 * kExperts;
-    const int narrow_gu = gate_up == QType::GGML_Q6_K ? (q6_use_wide ? std::min(narrow, q6_min) : std::max(narrow, columns)) : narrow;
-    const int narrow_dn = down == QType::GGML_Q6_K ? (q6_use_wide ? std::min(narrow, q6_min) : std::max(narrow, columns)) : narrow;
+    // NVFP4: the role-split kernels take wide single-pass calls (as Q6_K's: no CPU-served jobs, top-k >= 2, more than
+    // 40 columns an expert on average), jobs of more than NINFER_SM70_MOE_Q6_RS_MIN columns; the warp kernels the rest.
+    const bool nvfp4 = gate_up == QType::GGML_NVFP4;
+    const bool nvfp4_rs = nvfp4 && nvfp4_rs_enabled() && flags == nullptr && top_k >= 2 &&
+                          columns * top_k > 40 * kExperts;
+    const int nvfp4_narrow = nvfp4_rs ? std::min(narrow, q6_rs_min_columns()) : std::max(1, columns);
+    const int narrow_gu = nvfp4 ? nvfp4_narrow
+                        : gate_up == QType::GGML_Q6_K ? (q6_use_wide ? std::min(narrow, q6_min) : std::max(narrow, columns))
+                                                      : narrow;
+    const int narrow_dn = nvfp4 ? nvfp4_narrow
+                        : down == QType::GGML_Q6_K ? (q6_use_wide ? std::min(narrow, q6_min) : std::max(narrow, columns))
+                                                   : narrow;
     const bool narrow_gate_up = narrow_gu > 0 && (gate_up == QType::GGML_Q4_K || gate_up == QType::GGML_Q5_K ||
-                                                 gate_up == QType::GGML_Q6_K || (gate_up == QType::GGML_Q8_0 && q8_warp));
+                                                 gate_up == QType::GGML_Q6_K || nvfp4 ||
+                                                 (gate_up == QType::GGML_Q8_0 && q8_warp));
     const bool narrow_down = narrow_dn > 0 && (down == QType::GGML_Q5_K || down == QType::GGML_Q6_K ||
-                                           (down == QType::GGML_Q8_0 && q8_warp));
+                                           down == QType::GGML_NVFP4 || (down == QType::GGML_Q8_0 && q8_warp));
     const auto max_tiles      = [&](int n, int cols, int limit) { // no job holds more than the call's columns
         const int widest = std::min(limit, columns);
         return std::min(n * ((widest + cols - 1) / cols), (columns * top_k + cols - 1) / cols + n);
@@ -2546,6 +2714,7 @@ void experts_qwen4_a3b(QType gate_up, QType down, const __nv_bfloat16* x, const 
                                                                job_records, flags, b, n, narrow_gu, h_rows);
             };
             if (gate_up == QType::GGML_Q8_0) { launch(marlin::gate_up_kernel<QType::GGML_Q8_0>); }
+            else if (gate_up == QType::GGML_NVFP4) { launch(marlin::gate_up_kernel<QType::GGML_NVFP4>); }
             else if (gate_up == QType::GGML_Q4_K) { launch(marlin::gate_up_kernel<QType::GGML_Q4_K>); }
             else if (gate_up == QType::GGML_Q6_K) { launch(marlin::gate_up_kernel<QType::GGML_Q6_K>); }
             else { launch(marlin::gate_up_kernel<QType::GGML_Q5_K>); }
@@ -2588,6 +2757,34 @@ void experts_qwen4_a3b(QType gate_up, QType down, const __nv_bfloat16* x, const 
             }
             break;
         case QType::GGML_Q4_K: launch_gate_up<QType::GGML_Q4_K>(x, dispatch, source, record, top_k, job_records, flags, base, jobs, h_rows, stream, skip_gate_up); break;
+        case QType::GGML_NVFP4: {
+            if (!nvfp4_rs) { throw std::logic_error("expert hmma: NVFP4 block jobs without the role-split kernels"); }
+            if (record.gate_up_row_bytes != static_cast<std::uint32_t>(kSuperBytes<QType::GGML_NVFP4> * (kHidden / 256)) ||
+                record.up_offset % 16 != 0) {
+                throw std::invalid_argument("expert hmma: the record's gate/up rows are not NVFP4's");
+            }
+            // A single pass: x as FP16 in `outputs` (free until down runs), read by token. Several passes (staged
+            // experts): x read as BF16 and converted in the kernel, the same bits. h_rows of these jobs in FP16.
+            const dim3 grid(kIntermediate / (kRsRows / 2), rs_grid, jobs);
+            const auto run = [&](auto kernel, const __half* xin) {
+                kernel<<<grid, kRsThreads, kNvRsSmem, stream>>>(xin, dispatch, source, record, job_records, flags, base,
+                                                               top_k, h_rows, nullptr, skip_gate_up);
+            };
+            if (single_pass) {
+                const std::size_t vecs = static_cast<std::size_t>(columns) * (kHidden / 8);
+                auto* x_f16            = reinterpret_cast<__half*>(outputs);
+                cast_bf16_to_f16_kernel<<<static_cast<unsigned>((vecs + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
+                    x, x_f16, vecs);
+                const int probe = nvfp4_rs_probe();
+                if (probe == 1) { nvfp4_rs_configure<true, false, 1>(); run(nvfp4_rs_kernel<true, false, 1>, x_f16); }
+                else if (probe == 2) { nvfp4_rs_configure<true, false, 2>(); run(nvfp4_rs_kernel<true, false, 2>, x_f16); }
+                else { nvfp4_rs_configure<true, false, 0>(); run(nvfp4_rs_kernel<true, false, 0>, x_f16); }
+            } else {
+                nvfp4_rs_configure<true, true, 0>();
+                run(nvfp4_rs_kernel<true, true, 0>, reinterpret_cast<const __half*>(x));
+            }
+            break;
+        }
         case QType::GGML_Q6_K:
             if (record.gate_up_row_bytes != static_cast<std::uint32_t>(kSuperBytes<QType::GGML_Q6_K> * (kHidden / 256)) ||
                 record.up_offset % 16 != 0) {
@@ -2708,6 +2905,8 @@ void experts_qwen4_a3b(QType gate_up, QType down, const __nv_bfloat16* x, const 
         };
         if (down == QType::GGML_Q8_0) {
             wide ? launch(marlin::down_kernel<QType::GGML_Q8_0, 32>, 32) : launch(marlin::down_kernel<QType::GGML_Q8_0, 16>, 16);
+        } else if (down == QType::GGML_NVFP4) {
+            wide ? launch(marlin::down_kernel<QType::GGML_NVFP4, 32>, 32) : launch(marlin::down_kernel<QType::GGML_NVFP4, 16>, 16);
         } else if (down == QType::GGML_Q5_K) {
             wide ? launch(marlin::down_kernel<QType::GGML_Q5_K, 32>, 32) : launch(marlin::down_kernel<QType::GGML_Q5_K, 16>, 16);
         } else {
@@ -2736,6 +2935,23 @@ void experts_qwen4_a3b(QType gate_up, QType down, const __nv_bfloat16* x, const 
             }
             break;
         case QType::GGML_Q5_K: launch_down<QType::GGML_Q5_K>(dispatch, source, record, job_records, flags, base, jobs, h_rows, outputs, stream, skip_down); break;
+        case QType::GGML_NVFP4:
+            if (!nvfp4_rs) { throw std::logic_error("expert hmma: NVFP4 block jobs without the role-split kernels"); }
+            if (record.down_row_bytes != static_cast<std::uint32_t>(kSuperBytes<QType::GGML_NVFP4> * (kIntermediate / 256)) ||
+                record.down_offset % 16 != 0) {
+                throw std::invalid_argument("expert hmma: the record's down rows are not NVFP4's");
+            }
+        {
+            const auto run = [&](auto kernel) {
+                kernel<<<dim3(kHidden / kRsRows, rs_grid, jobs), kRsThreads, kNvRsSmem, stream>>>(
+                    nullptr, dispatch, source, record, job_records, flags, base, top_k, h_rows, outputs, skip_down);
+            };
+            const int probe = nvfp4_rs_probe();
+            if (probe == 1) { nvfp4_rs_configure<false, false, 1>(); run(nvfp4_rs_kernel<false, false, 1>); }
+            else if (probe == 2) { nvfp4_rs_configure<false, false, 2>(); run(nvfp4_rs_kernel<false, false, 2>); }
+            else { nvfp4_rs_configure<false, false, 0>(); run(nvfp4_rs_kernel<false, false, 0>); }
+            break;
+        }
         default:
             if (q6_wide) {
                 if (record.down_row_bytes != static_cast<std::uint32_t>(kSuperBytes<QType::GGML_Q6_K> * (kIntermediate / 256)) ||

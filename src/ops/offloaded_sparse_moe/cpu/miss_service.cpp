@@ -129,6 +129,10 @@ struct CpuMissService::Impl {
                                      : layer.records + static_cast<std::uint64_t>(r.expert[j]) * layer.record_stride;
                     if (job.record == nullptr) { throw std::runtime_error("CPU miss request names an expert with no RAM copy"); }
                     job.format = layer.format;
+                    // NVFP4: the expert's row of the layer's host factors.
+                    job.factors = layer.expert_scales != nullptr
+                                      ? layer.expert_scales + 3 * static_cast<std::size_t>(r.expert[j])
+                                      : nullptr;
                     job.shape  = options.shape;
                     job.ncols  = r.ncols[j];
                     const auto hidden = static_cast<std::size_t>(options.shape.hidden);
@@ -172,6 +176,10 @@ CpuMissService::CpuMissService(std::vector<Layer> layers, Options options) : imp
         if ((layer.records == nullptr && layer.slots == nullptr) ||
             layer.record_stride < record_geometry(layer.format, o.shape).bytes) {
             throw std::invalid_argument("CPU miss service layer is incomplete");
+        }
+        if ((record_geometry(layer.format, o.shape).gate_up == QType::GGML_NVFP4) != (layer.expert_scales != nullptr)) {
+            throw std::invalid_argument("CPU miss service: NVFP4 layers need their host factors, and only they take "
+                                        "them");
         }
     }
     const auto mapped = [](std::size_t bytes) {

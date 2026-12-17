@@ -30,11 +30,13 @@ A person can follow the same steps; nothing here requires an agent.
 | Piece | What | Size |
 |---|---|---|
 | `build-v100/apps/ninfer-serve` | the server, compiled for `sm_70` | 0.6 GB; its build tree can reach 20 GB |
-| `Qwen4-35B-A3B-UD-Q6_K_XL-0000{1,2}-of-00002.gguf` | Unsloth's GGUF, the source of the next two files | 52.2 GB |
-| `qwen4_35b_a3b_ud_q6_k_xl.ninfer` | the model that is served: the GGUF's weights, repacked | 30.8 GB |
-| `qwen4_35b_a3b_ud_q6_k_xl.ngram` | the model's n-gram embedding table, in its own file | 21.8 GB |
-| `mmproj-BF16.gguf` | Unsloth's vision tower (only for images) | 0.9 GB |
-| `qwen4_35b_a3b_ud_q6_k_xl_vision.ninfer` | the model with the vision tower added (only for images) | 31.7 GB |
+| `qwen4_35b_a3b_nvfp4.ninfer` | NVFP4 model (option A, faster, text only) | 22.5 GB (exported GGUF is 66.5 GB; source checkpoint ~22 GB) |
+| `qwen4_35b_a3b_nvfp4.ngram` | NVFP4 model's n-gram embedding table | 21.8 GB |
+| `Qwen4-35B-A3B-UD-Q6_K_XL-0000{1,2}-of-00002.gguf` | Unsloth's Q6 GGUF (option B, source of the next two files) | 52.2 GB |
+| `qwen4_35b_a3b_ud_q6_k_xl.ninfer` | Q6 model: the GGUF's weights, repacked | 30.8 GB |
+| `qwen4_35b_a3b_ud_q6_k_xl.ngram` | Q6 model's n-gram embedding table, in its own file | 21.8 GB |
+| `mmproj-BF16.gguf` | Unsloth's vision tower (only for images, Q6 only) | 0.9 GB |
+| `qwen4_35b_a3b_ud_q6_k_xl_vision.ninfer` | Q6 model with the vision tower added (only for images) | 31.7 GB |
 | context folder | conversation checkpoints (optional disk tier) | up to 64 GB |
 
 You can delete the GGUF files after the two converted files are written and the server starts from
@@ -94,7 +96,7 @@ available host RAM; do not run it while someone is benchmarking on the same mach
 `ninfer_tests` targets for a deployment.
 
 Expected result: `build-v100/apps/ninfer-serve` exists and `build-v100/apps/ninfer-serve --version`
-prints `ninfer-serve 0.24.0-v100-qwen4.5`.
+prints `ninfer-serve 0.24.0-v100-qwen4.6`.
 
 To build in a container instead of on the host:
 
@@ -111,7 +113,60 @@ runtime).
 
 ## Step 3. Get the model files
 
-### 3a. Download Unsloth's UD-Q6_K_XL GGUF
+Choose one of two routes. Ask the operator if they did not specify one:
+
+- **Option A: NVFP4 (`qwen4_35b_a3b_nvfp4.ninfer`, 22.5 GB).** Faster, holds up better at long context, text only
+  (no vision tower in this release).
+- **Option B: Unsloth UD-Q6_K_XL (`qwen4_35b_a3b_ud_q6_k_xl.ninfer`, 30.8 GB).** Supports the optional vision tower
+  for images and video (step 3c).
+
+### Option A: NVFP4
+
+1. Download NVIDIA's NVFP4 checkpoint (about 22 GB) and export it to GGUF with llama.cpp's converter
+   (tested at llama.cpp commit `08c00f2`); the 256 routed experts per layer stay NVFP4:
+
+```bash
+pip install -U huggingface_hub          # provides the `hf` command
+hf download nvidia/Qwen4-35B-A3B-NVFP4 --local-dir /srv/ninfer/nvidia-Qwen4-35B-A3B-NVFP4
+
+git clone https://github.com/ggml-org/llama.cpp /srv/ninfer/llama.cpp && git -C /srv/ninfer/llama.cpp checkout 08c00f2
+python3 -m venv /srv/ninfer/venv
+/srv/ninfer/venv/bin/pip install -r /srv/ninfer/llama.cpp/requirements/requirements-convert_hf_to_gguf.txt
+/srv/ninfer/venv/bin/python /srv/ninfer/llama.cpp/convert_hf_to_gguf.py \
+    /srv/ninfer/nvidia-Qwen4-35B-A3B-NVFP4 --outtype bf16 \
+    --outfile /srv/ninfer/gguf/qwen4-35b-a3b-nvfp4.gguf
+```
+
+2. Download Unsloth's Q8_0 GGUF for the base model's MTP drafter (NVIDIA's checkpoint ships its own drafter,
+   which stops earlier; `--mtp-gguf` substitutes the base drafter with identical verified output):
+
+```bash
+hf download unsloth/Qwen4-35B-A3B-GGUF --include "Q8_0/*" --local-dir /srv/ninfer/gguf
+```
+
+3. Convert to server format (CPU only, about 6 minutes; needs PyTorch CPU, NumPy and safetensors):
+
+```bash
+/srv/ninfer/venv/bin/pip install numpy safetensors
+/srv/ninfer/venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu
+
+cd /path/to/this/checkout
+/srv/ninfer/venv/bin/python -m tools.convert --recipe qwen4_exp_gguf --name Qwen4-35B-A3B-NVFP4 --device cpu \
+    --dense-format q8_0 \
+    --model /srv/ninfer/gguf/qwen4-35b-a3b-nvfp4.gguf \
+    --mtp-gguf /srv/ninfer/gguf/Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf \
+    --out /srv/ninfer/models/qwen4_35b_a3b_nvfp4.ninfer \
+    --ngram-out /srv/ninfer/models/qwen4_35b_a3b_nvfp4.ngram
+```
+
+Expected result: exit status 0, `/srv/ninfer/models/qwen4_35b_a3b_nvfp4.ninfer` of about 22.5 GB and
+`/srv/ninfer/models/qwen4_35b_a3b_nvfp4.ngram` of about 21.8 GB. The exported GGUF is 66.5 GB (the dense
+weights are BF16 there). The GGUF files can be deleted after the converted files are verified and the server
+starts (ask first). Skip step 3c: no vision tower was tested with the NVFP4 file.
+
+### Option B: Unsloth UD-Q6_K_XL
+
+#### 3a. Download Unsloth's UD-Q6_K_XL GGUF
 
 ```bash
 pip install -U huggingface_hub          # provides the `hf` command
@@ -133,7 +188,7 @@ If the sizes or checksums differ (Unsloth has replaced the files since), stop an
 operator: a different file was not benchmarked. Hugging Face may cap one connection at about
 20 MB/s, in which case the download takes 45 minutes.
 
-### 3b. Convert to server format
+#### 3b. Convert to server format
 
 The server reads its native format, not GGUF. Conversion repacks weights without changing any
 value: routed experts are grouped into one record per expert, and the n-gram embedding table goes
@@ -167,7 +222,7 @@ The repository also includes `tools/convert/requant_experts.py`, which re-encode
 NInfer-3090's published Q8_0 model to Q6_K. That file benchmarks the same (BENCHMARKS.md,
 section 5) but takes more steps; use the Unsloth route unless the operator asks otherwise.
 
-### 3c. Add the vision tower (only if the operator wants images)
+#### 3c. Add the vision tower (Q6 only, if the operator wants images)
 
 Ask the operator first. The vision file is 31.7 GB on top of the text model; text speed is the same
 with it (BENCHMARKS.md, section 12).
@@ -185,6 +240,9 @@ Expected result: a file of 31,674,116,608 bytes. The `.ngram` file stays the sam
 
 ## Step 4. Choose a profile
 
+Both model files (NVFP4 and UD-Q6_K_XL) use the same profiles. `two-sessions`, `four-sessions` and
+`eight-sessions` pass `--mtp-rows-verify` to decode sessions together.
+
 | Profile | Sessions x context | Choose it when |
 |---|---|---|
 | `two-sessions` | 2 x 524,288 tokens | the default: long contexts, and a second request should not wait behind the first |
@@ -198,17 +256,23 @@ on it as on `one-session`.
 ## Step 5. First start, by hand
 
 Start the server in a terminal multiplexer or in the background with output redirected to a log
-file:
+file. Both model files use the same script and profiles; point `NINFER_MODEL` and
+`NINFER_NGRAM_VOLUME` at either `qwen4_35b_a3b_nvfp4.*` or `qwen4_35b_a3b_ud_q6_k_xl.*`:
 
 ```bash
-export NINFER_MODEL=/srv/ninfer/models/qwen4_35b_a3b_ud_q6_k_xl.ninfer
-export NINFER_NGRAM_VOLUME=/srv/ninfer/models/qwen4_35b_a3b_ud_q6_k_xl.ngram
+# NVFP4:
+export NINFER_MODEL=/srv/ninfer/models/qwen4_35b_a3b_nvfp4.ninfer
+export NINFER_NGRAM_VOLUME=/srv/ninfer/models/qwen4_35b_a3b_nvfp4.ngram
+# Or UD-Q6_K_XL:
+# export NINFER_MODEL=/srv/ninfer/models/qwen4_35b_a3b_ud_q6_k_xl.ninfer
+# export NINFER_NGRAM_VOLUME=/srv/ninfer/models/qwen4_35b_a3b_ud_q6_k_xl.ngram
+
 export NINFER_CONTEXT_DIR=/srv/ninfer/context        # optional: checkpoints on NVMe
 # export NINFER_GPU=<index or UUID>                  # required when the host has more than one V100
 nohup deploy/v100-qwen4/serve.sh two-sessions > ninfer-qwen4.log 2>&1 &
 ```
 
-For images, set `NINFER_MODEL` to the `_vision.ninfer` file and add `export NINFER_VISION=1`. The log
+For images (Q6 only), set `NINFER_MODEL` to the `_vision.ninfer` file and add `export NINFER_VISION=1`. The log
 then also shows `vision: tower warmed up in 0.2 s` (0.8 s on a cold start).
 
 The script checks the GPU, sets the switches and binds `127.0.0.1:8080`. Start-up takes about 65
@@ -228,7 +292,7 @@ engine ready | Qwen4-35B-A3B | total 1m 4.7s
 | In the log | Meaning | Action |
 |---|---|---|
 | `100.0% of the 10240 routed experts` | every expert is in VRAM | good |
-| a lower percentage on `two-sessions` or `one-session` | something else holds VRAM, or the wrong model file is loaded | check `nvidia-smi`; check that the converted UD-Q6_K_XL file is the one served |
+| a lower percentage on `two-sessions` or `one-session` | something else holds VRAM, or the wrong model file is loaded | check `nvidia-smi`; check that the converted NVFP4 or UD-Q6_K_XL file is the one served |
 | `RAM: the memory-lock limit is ... Continuing anyway` | expected with these profiles | none |
 | `planned N experts in VRAM but the expert cache holds M` | start-up sizing failed | report it with the full line; do not retry with other flags |
 | the process exits during start | usually host RAM | read the last 30 lines; report the `RAM ledger` line |
@@ -292,18 +356,18 @@ Each command prints its tables on completion. Pass `--api-key` if the server req
 **Reference figures** (`two-sessions`; the reference card runs with ECC off, its memory clock at
 1,053 MHz and a PCIe Gen3 x8 link):
 
-| Measure | Reference |
-|---|---|
-| decode set, 24 prompts | 199 tok/s mean (145 to 280) |
-| decode, edit / code / math / story | 571 / 204 / 164 to 192 / 129 tok/s |
-| 2K prompt, time to first token | 0.47 to 0.80 s |
-| 8K prompt | 1.33 s |
-| 30K prompt | 4.1 to 4.6 s (the first long prompt after a start can take about 5.5 s while the n-gram table is still loading into RAM) |
-| 60K prompt | 8.5 s |
-| 121K prompt | 18.4 s |
-| 260K prompt | 44 s |
-| 500K prompt | 95 s |
-| two 30K prompts at once | both first tokens at 9.2 s, 77 tok/s each |
+| Measure | NVFP4 reference | Q6 reference |
+|---|---|---|
+| decode set, 24 prompts | 212.7 tok/s mean (154.8 to 311.3) | 201.5 tok/s mean (146.7 to 283.4) |
+| decode, edit / code / math / story | 623.2-623.7 / 222.8 / 234.5-235.2 / 141.7 tok/s | 571.5-571.6 / 203.6-204.9 / 192.2-192.7 / 128.5-129.3 tok/s |
+| 2K prompt, time to first token | 0.45 s | 0.44 s |
+| 8K prompt | 1.19 s | 1.17 s |
+| 30K prompt | 4.41 s | 4.38 s |
+| 60K prompt | 7.96 s | 8.21 s |
+| 121K prompt | 16.44 s | 17.52 s |
+| 260K prompt | 37.48 s | 39.23 s |
+| 500K prompt | 80.97 s | 85.80 s |
+| two 30K prompts at once, total decode | 268 tok/s (first tokens at 8.1 s) | 251 tok/s (first tokens at 8.5 / 8.4 s) |
 
 Speed depends on memory clock, PCIe link, disk and free RAM, so another host will not reproduce
 these figures exactly. If a figure is more than about 15% below reference, check the following:
@@ -315,7 +379,7 @@ these figures exactly. If a figure is more than about 15% below reference, check
 | the first prompts after a start are seconds slower, later ones are fine | the n-gram table was swapped out | `grep VmSwap /proc/$(pgrep -x ninfer-serve)/status` should be 0 kB |
 | long prompts slower, short ones fine | slow disk or little free RAM (n-gram rows read from disk) | the server log's `n-gram rows ... block reads, N s` per request |
 | long prompts slower with a narrow PCIe link | expert streaming over the link | `pcie.link.width.current` |
-| the edit case as slow as on `four-sessions` (about 346 tok/s) | copy drafts off | the profile name; the binary's version (copy drafts above one session need `qwen4.2`) |
+| the edit case as slow as on `four-sessions` (372 tok/s on NVFP4, 346 tok/s on Q6) | copy drafts off | the profile name; the binary's version (copy drafts above one session need `qwen4.2`) |
 
 The second row is an expectation rather than a measurement: the reference card was not benchmarked
 at stock settings.
@@ -382,16 +446,19 @@ Ask the operator which deployment form they want; both use the same launcher.
 
 Known limits to communicate to the operator:
 
-- Images and video need the vision file and `NINFER_VISION=1`; they were measured with `two-sessions`.
-  While images are being encoded, the other session's answer decodes about 10% slower for those seconds.
-- A request processed alongside another can produce different greedy text than the same request
-  alone (rounding differences from how the prompt is cut into calls); both outputs are valid.
+- No vision tower was tested with the NVFP4 file. Images and video need the Q6 vision file and `NINFER_VISION=1`;
+  they were measured with `two-sessions`. While images are being encoded, the other session's answer decodes
+  about 10% slower for those seconds.
+- The 1M-token context (NVFP4) needs a one-session server started by hand with `--max-context 1048576 --kv-capacity 1048576`.
+- Greedy output depends on how many sessions are decoded in one pass (rounding in the 4-bit path and concurrent
+  batching), so the same prompt can give slightly different text alone and beside other requests; both are valid.
 - With `NINFER_CONTEXT_DIR`, the checkpoint of a prompt above about 250K tokens is written to disk
   between requests; under continuous load, the request that needs its space waits for the rest of it.
   Without it, checkpoints live in 4 GiB of RAM and long conversations are re-read more often.
 - A long document and its question sent in one message share no checkpoint with the next question
   about that document unless the client marks the end of the document as a cache breakpoint.
-- Two contexts of about 500K tokens decoding simultaneously run at about 28 tok/s each.
+- Two 500K requests sent at once reach their first token in 171.3 / 165.2 s and decode at 72 / 26 tok/s
+  (98 total) on NVFP4, and 196.5 / 196.3 s and 43 / 41 tok/s (84 total) on Q6.
 
 ## Step 9. Report
 
