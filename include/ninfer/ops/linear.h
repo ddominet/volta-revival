@@ -296,6 +296,10 @@ void linear_columnwise(const Tensor& x, const Weight& w, Tensor& out, LinearPoli
 
 // Fused silu_mul(gate, up) + Q8_0 K=512 down projection for decode/verify widths T <= 16 (bit-exact
 // to silu_mul followed by linear, eliminating the intermediate kernel launch and HBM round-trip).
+// A16 Q8_0 linears for the process (ops/linear/ggml/ggml_launch.h, ggml_q8_a16_enabled): the Qwen4 loader turns it
+// on for a model with NVFP4 routed experts, whose checkpoint keeps every other weight at 16 bits.
+void set_ggml_q8_a16(bool on);
+
 [[nodiscard]] bool linear_swiglu_q8_k512(const Tensor& gate, const Tensor& up, const Weight& w, Tensor& out,
                                          cudaStream_t stream);
 

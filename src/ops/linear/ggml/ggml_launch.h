@@ -57,6 +57,22 @@ void ggml_mmvq_pair_launch(QType first, QType second, const std::uint8_t* w1, co
 // and w and x are 16-byte aligned. Needs no workspace.
 std::int32_t ggml_q8_hmma_min_tokens(std::int32_t k);
 bool ggml_q8_hmma_covers(std::int32_t k);
+// A16 (W8A16) Q8_0 linears (ggml_q8_hmma.cu): on for a process whose model has NVFP4 experts (set_ggml_q8_a16, from
+// the Qwen4 loader) or with NINFER_GGML_Q8_A16=1 (=0 forces it off). Under it every Q8_0 linear, pair and FP32 head
+// below the tensor-core prefill width runs with its activations kept at 16 bits (binary16 under a power-of-two
+// group scale; exact for values at least 2^-31 of the group's largest) on the tensor cores (K = 2048, 4096) or in FP32 (K <= 512): no Q8_1 cast.
+bool ggml_q8_a16_enabled();
+void set_ggml_q8_a16(bool on);
+// How many A16 calls found no route and returned false (the caller then casts to Q8_1; reported once on stderr).
+std::uint64_t ggml_q8_a16_fallbacks();
+// Any t >= 1 (calls of more than 16 columns run in chunks of 16); w2 / out2 null for one matrix. False when the
+// shape has no A16 route (then nothing ran).
+bool ggml_q8_a16_launch(const std::uint8_t* w1, const std::uint8_t* w2, const __nv_bfloat16* x, __nv_bfloat16* out1,
+                        __nv_bfloat16* out2, std::int32_t n1, std::int32_t n2, std::int32_t k, std::int32_t t,
+                        bool residual, cudaStream_t stream);
+bool ggml_q8_a16_fp32_launch(const std::uint8_t* w, const __nv_bfloat16* x, float* out, std::int32_t n, std::int32_t k,
+                             std::int32_t t, cudaStream_t stream);
+
 bool ggml_q8_hmma_launch(const std::uint8_t* w, const __nv_bfloat16* x, __nv_bfloat16* out, std::int32_t n,
                          std::int32_t k, std::int32_t t, bool residual, cudaStream_t stream);
 bool ggml_q8_hmma_pair_launch(const std::uint8_t* w1, const std::uint8_t* w2, const __nv_bfloat16* x,

@@ -97,6 +97,16 @@ static bool q6_mma256_enabled() {
     return enabled;
 }
 
+// NVFP4 calls of at most 16 columns on the two-warp-a-group kernels (marlin::narrow): on unless
+// NINFER_SM70_MOE_NVFP4_NARROW=0 (then they stay on the warp kernels).
+static bool nvfp4_narrow_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("NINFER_SM70_MOE_NVFP4_NARROW");
+        return v == nullptr || std::string(v) != "0";
+    }();
+    return on;
+}
+
 // The role-split 128 x 128 NVFP4 kernels (expert_hmma_sm70_nvfp4_rs.cuh) for wide NVFP4 calls: on unless
 // NINFER_SM70_MOE_NVFP4_RS=0 (then NVFP4 stays on the warp kernels at every width).
 static bool nvfp4_rs_enabled() {
@@ -2292,12 +2302,22 @@ __device__ __forceinline__ void q8_mma(const std::uint8_t* gate, const std::uint
 struct Nvfp4Raw {
     std::uint32_t scale, w[8];
 };
+// Block q's 36 bytes sit at 36 q of the 16-byte aligned super-block, so the three aligned 16-byte chunks from
+// (36 q) & ~15 hold them, the scale word being word q of the twelve: three coalesced loads a block instead of nine
+// 4-byte ones (which asked the memory system for each 32-byte sector several times over).
 __device__ __forceinline__ Nvfp4Raw nvfp4_load(const std::uint8_t* b, int q) {
-    const auto* p = reinterpret_cast<const std::uint32_t*>(b + 36 * q);
-    Nvfp4Raw r;
-    r.scale = __ldg(p);
+    const auto* p = reinterpret_cast<const uint4*>(b + ((36 * q) & ~15));
+    const uint4 c0 = __ldg(p), c1 = __ldg(p + 1), c2 = __ldg(p + 2);
+    const std::uint32_t w[12] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w, c2.x, c2.y, c2.z, c2.w};
+    // Down by q words in two stages (2 if q & 2, then 1 if q & 1): 19 selects.
+    const bool by2 = (q & 2) != 0, by1 = (q & 1) != 0;
+    std::uint32_t a[10];
 #pragma unroll
-    for (int t = 0; t < 8; ++t) { r.w[t] = __ldg(p + 1 + t); }
+    for (int i = 0; i < 10; ++i) { a[i] = by2 ? w[i + 2] : w[i]; }
+    Nvfp4Raw r;
+    r.scale = by1 ? a[1] : a[0];
+#pragma unroll
+    for (int t = 0; t < 8; ++t) { r.w[t] = by1 ? a[t + 2] : a[t + 1]; }
     return r;
 }
 
@@ -2619,6 +2639,289 @@ __global__ void __launch_bounds__(kThreads, 2)
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// NVFP4 calls of at most 16 columns: a decode round's verification, a few tokens of one or several sessions on a
+// dozen or two experts. Such a call is bound by the instructions it executes (an SM issues about one a cycle here,
+// whatever its warps; skipping the weights it reads changes little), and the warp kernels above spend many that are
+// not the product: 8-warp blocks, two an SM, load the SMs unevenly (a call of twelve jobs takes as long as one of
+// twenty), every block pays a prefix sum over the launch's jobs before it starts and stages sixteen columns a chunk
+// whatever the job has, and each lane runs the output step for all eight of its sums. Here a block is two warps a
+// group of 8 columns (16 intermediates of a job, or 64 of its output rows), eight an SM, found directly from its
+// index; only the job's own groups are staged and multiplied; a record word's nibbles are multiplied in the order
+// they decode in (x is staged in that order, which saves two byte permutes a word); a block's four scales are built
+// as binary16 bits two a word instead of through two conversions each; and a lane computes only its own two sums'
+// outputs. The same arithmetic as the warp kernels otherwise: E2M1 times UE4M3 exact in FP16, mma.m8n8k4 into FP32,
+// the quad pairs' sums added in a fixed order.
+namespace narrow {
+
+// G groups of 8 columns: a block of 2 G warps, 8 / G blocks an SM.
+template <int G>
+inline constexpr int kThreadsOf = 64 * G;
+
+// 16 FP16 values (a: values 0-7, b: 8-15) in the order the record's nibbles decode in: value v at 2 (v % 8) + v / 8.
+__device__ __forceinline__ void store16(uint4 a, uint4 b, __half* dst) {
+    auto* out = reinterpret_cast<uint2*>(dst);
+    out[0] = make_uint2(__byte_perm(a.x, b.x, 0x5410U), __byte_perm(a.x, b.x, 0x7632U));
+    out[1] = make_uint2(__byte_perm(a.y, b.y, 0x5410U), __byte_perm(a.y, b.y, 0x7632U));
+    out[2] = make_uint2(__byte_perm(a.z, b.z, 0x5410U), __byte_perm(a.z, b.z, 0x7632U));
+    out[3] = make_uint2(__byte_perm(a.w, b.w, 0x5410U), __byte_perm(a.w, b.w, 0x7632U));
+}
+
+// The block's four scale bytes as FP16 pairs (c[j]: scale j twice), nvfp4_c's values: the UE4M3 value
+// 2^(e - 7) (1 + m / 8) is the binary16 (e + 8) << 10 | m << 7, built two bytes a word; a block with an exponent of 0
+// (m 2^-9) or the byte 0x7F (0, like ggml) takes the conversions.
+__device__ __forceinline__ void scale_pairs(std::uint32_t scale, __half2 (&c)[4]) {
+    const std::uint32_t normal = (scale & 0x78787878U) + 0x78787878U; // bit 7 of a byte: its exponent is not 0
+    const std::uint32_t nan    = scale ^ 0x7F7F7F7FU;                 // a zero byte: the scale byte is 0x7F
+    std::uint32_t lo = ((__byte_perm(scale, 0U, 0x4140U) & 0x007F007FU) << 7) + 0x20002000U; // bytes 0, 1
+    std::uint32_t hi = ((__byte_perm(scale, 0U, 0x4342U) & 0x007F007FU) << 7) + 0x20002000U; // bytes 2, 3
+    if ((normal & 0x80808080U) != 0x80808080U || ((nan - 0x01010101U) & ~nan & 0x80808080U) != 0U) {
+        std::uint32_t h[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            h[j] = static_cast<std::uint32_t>(
+                __half_as_ushort(__float2half_rn(2.0F * device::nvfp4_scale_half((scale >> (8 * j)) & 0xFFU))));
+        }
+        lo = h[0] | (h[1] << 16);
+        hi = h[2] | (h[3] << 16);
+    }
+    const std::uint32_t p[4] = {__byte_perm(lo, lo, 0x1010U), __byte_perm(lo, lo, 0x3232U), __byte_perm(hi, hi, 0x1010U),
+                                __byte_perm(hi, hi, 0x3232U)};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) { c[j] = *reinterpret_cast<const __half2*>(&p[j]); }
+}
+
+// Block q's 64 values of the gate row (and with Up the up row) against the staged columns of the job's first
+// `groups` groups at xq (the block's 64 staged values of this lane's column of group 0; group g's kXLd-style stride
+// `ld` halves times 8 g further).
+template <bool Up, int G>
+__device__ __forceinline__ void mma_block(const Nvfp4Raw& rg, const Nvfp4Raw* ru, const __half* xq, int ld, int groups,
+                                          float (&acc)[G][8], float (*acc_up)[8]) {
+    std::uint32_t table[4];
+    nvfp4_table(table);
+    __half2 cgs[4], cus[4];
+    scale_pairs(rg.scale, cgs);
+    if constexpr (Up) { scale_pairs(ru->scale, cus); }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const __half2 cg = cgs[j];
+        __half2 cu       = cg;
+        if constexpr (Up) { cu = cus[j]; }
+#pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            const int t             = 2 * j + sub;
+            const std::uint32_t wg  = rg.w[t];
+            const std::uint32_t sg  = 0x32103210U | ((wg & 0x88888888U) >> 1);
+            std::uint32_t wu = 0, su = 0;
+            if constexpr (Up) {
+                wu = ru->w[t];
+                su = 0x32103210U | ((wu & 0x88888888U) >> 1);
+            }
+#pragma unroll
+            for (int i = 0; i < 2; ++i) { // two bytes of the word: values 4 sub + 2 i + {0, 8, 1, 9}
+                const std::uint32_t shift = 16U * static_cast<std::uint32_t>(i);
+                const std::uint32_t hg =
+                    __byte_perm(__byte_perm(table[0], table[1], wg >> shift), __byte_perm(table[2], table[3], wg >> shift),
+                                sg >> shift);
+                std::uint32_t a0, a1, u0 = 0, u1 = 0;
+                nvfp4_to_a(hg, cg, a0, a1);
+                if constexpr (Up) {
+                    const std::uint32_t hu = __byte_perm(__byte_perm(table[0], table[1], wu >> shift),
+                                                         __byte_perm(table[2], table[3], wu >> shift), su >> shift);
+                    nvfp4_to_a(hu, cu, u0, u1);
+                }
+#pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    if (g < groups) {
+                        const uint2 bv = *reinterpret_cast<const uint2*>(xq + 8 * g * ld + 16 * j + 8 * sub + 4 * i);
+                        mma(acc[g], a0, a1, bv.x, bv.y);
+                        if constexpr (Up) { mma(acc_up[g], u0, u1, bv.x, bv.y); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The quad pairs' partial sums added in the warp kernels' order (reduce).
+__device__ __forceinline__ void reduce8(float (&acc)[8]) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        acc[i] += __shfl_xor_sync(0xFFFFFFFFU, acc[i], 4);
+        acc[i] += __shfl_xor_sync(0xFFFFFFFFU, acc[i], 8);
+    }
+}
+
+// Sum e (0, 1) of the two a lane of quad pair q writes of the eight it holds: 2q + e.
+__device__ __forceinline__ float own(const float (&v)[8], int q, int e) {
+    return q < 2 ? (q == 0 ? v[e] : v[2 + e]) : (q == 2 ? v[4 + e] : v[6 + e]);
+}
+
+// Block b: job base + b / RowBlocks (none past the dispatch's count, none the CPU serves, none of more than Cols
+// columns), its row block b % RowBlocks.
+struct Work {
+    int job, expert, first, count, row_block;
+};
+template <int RowBlocks, int Cols>
+__device__ __forceinline__ bool find_work(const MoeDispatch& dispatch, const std::int32_t* flags, int base, int jobs,
+                                          Work& w) {
+    const int b = static_cast<int>(blockIdx.x), slot = b / RowBlocks;
+    w.job       = base + slot;
+    w.row_block = b % RowBlocks;
+    if (slot >= jobs || w.job >= *dispatch.job_count || (flags != nullptr && flags[w.job] != 0)) { return false; }
+    w.expert = dispatch.jobs[w.job];
+    w.first  = dispatch.offsets[w.expert];
+    w.count  = dispatch.offsets[w.expert + 1] - w.first;
+    return w.count > 0 && w.count <= Cols;
+}
+
+// One block per (16 G intermediates, job): warp w the gate and up rows of 8 of them; SwiGLU in registers into h_rows.
+template <int G>
+__global__ void __launch_bounds__(64 * G, 8 / G)
+    gate_up_kernel(const bf16* __restrict__ x, MoeDispatch dispatch, MoeExpertSource source, RecordLayout g, int top_k,
+                   const std::uint8_t* const* __restrict__ job_records, const std::int32_t* __restrict__ flags, int base,
+                   int jobs, float* __restrict__ h_rows) {
+    constexpr int kThreadsN = 64 * G, kWarpsN = 2 * G, kCols = 8 * G;
+    constexpr int kSuper = kSuperBytes<QType::GGML_NVFP4>;
+    constexpr int kRowB  = kSuper * (kHidden / 256);
+    __shared__ __align__(16) __half xs[kCols * kXLd];
+    Work w;
+    if (!find_work<kIntermediate / (kWarpsN * kRows), kCols>(dispatch, flags, base, jobs, w)) { return; }
+    const int expert = w.expert, first = w.first, count = w.count;
+    const int groups = (count + 7) / 8;
+    const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+    const int q = (lane >> 2) & 3, r8 = (lane & 3) + 4 * (lane >> 4);
+    const int u0 = w.row_block * (kWarpsN * kRows) + warp * kRows;
+    const std::uint8_t* record = record_of(source, job_records, expert, w.job);
+    const std::uint8_t* gate   = record + static_cast<std::size_t>(u0 + r8) * kRowB;
+    const std::uint8_t* up     = record + g.up_offset + static_cast<std::size_t>(u0 + r8) * kRowB;
+    constexpr int kSupers = kHidden / 256, kChunkSupers = kKChunk / 256, kChunk16 = kKChunk / 16;
+    float acc_g[G][8] = {}, acc_u[G][8] = {};
+    Nvfp4Raw raw_g = nvfp4_load(gate, q), raw_u = nvfp4_load(up, q);
+    const __half* xq = xs + r8 * kXLd + 64 * q;
+#pragma unroll 1
+    for (int super = 0; super < kSupers; ++super) {
+        const int next       = super + 1 < kSupers ? super + 1 : super;
+        const Nvfp4Raw next_g = nvfp4_load(gate + next * kSuper, q), next_u = nvfp4_load(up + next * kSuper, q);
+        if (super % kChunkSupers == 0) {
+            const int k0 = super * 256;
+            __syncthreads(); // the previous chunk read
+#pragma unroll
+            for (int i = tid; i < kCols * kChunk16; i += kThreadsN) {
+                const int c = i / kChunk16, m = i % kChunk16;
+                if (c < count) {
+                    const auto* row = reinterpret_cast<const uint4*>(
+                        x + static_cast<std::size_t>(dispatch.entries[first + c] / top_k) * kHidden + k0 + 16 * m);
+                    store16(bf16x8_to_f16x8(__ldg(row)), bf16x8_to_f16x8(__ldg(row + 1)), xs + c * kXLd + 16 * m);
+                } else if (super == 0 && c < 8 * groups) { // a column the job does not have: zeros, once
+                    const uint4 zero = make_uint4(0, 0, 0, 0);
+                    store16(zero, zero, xs + c * kXLd + 16 * m);
+                }
+            }
+            __syncthreads();
+        }
+        mma_block<true, G>(raw_g, &raw_u, xq + 256 * (super % kChunkSupers), kXLd, groups, acc_g, acc_u);
+        raw_g = next_g;
+        raw_u = next_u;
+    }
+    const float factor_g = __ldg(source.expert_scales + 3 * expert), factor_u = __ldg(source.expert_scales + 3 * expert + 1);
+#pragma unroll
+    for (int gi = 0; gi < G; ++gi) {
+        if (gi >= groups) { continue; }
+        reduce8(acc_g[gi]);
+        reduce8(acc_u[gi]);
+#pragma unroll
+        for (int e = 0; e < 2; ++e) { // quad pair q writes sums 2q and 2q + 1 of the eight its lanes hold
+            const int i   = 2 * q + e;
+            const int row = (lane & 1) + (i & 2) + 4 * (lane >> 4);
+            const int col = 8 * gi + (i & 4) + (lane & 2) + (i & 1);
+            if (col < count) {
+                h_rows[static_cast<std::size_t>(first + col) * kIntermediate + u0 + row] = canon::swiglu_f32(
+                    __fmul_rn(own(acc_g[gi], q, e), factor_g), __fmul_rn(own(acc_u[gi], q, e), factor_u));
+            }
+        }
+    }
+}
+
+// One block per (64 G output rows, job): warp w 32 of the rows in four groups of 8; the job's h rows staged once as
+// FP16 (saturated, as the warp kernel stages them).
+template <int G>
+__global__ void __launch_bounds__(64 * G, 8 / G)
+    down_kernel(MoeDispatch dispatch, MoeExpertSource source, RecordLayout g,
+                const std::uint8_t* const* __restrict__ job_records, const std::int32_t* __restrict__ flags, int base,
+                int jobs, const float* __restrict__ h_rows, bf16* __restrict__ outputs) {
+    constexpr int kThreadsN = 64 * G, kWarpsN = 2 * G, kCols = 8 * G;
+    constexpr int kSuper = kSuperBytes<QType::GGML_NVFP4>;
+    constexpr int kRowB  = kSuper * (kIntermediate / 256);
+    constexpr int kH16   = kIntermediate / 16;
+    __shared__ __align__(16) __half xs[kCols * kDownLd];
+    Work w;
+    if (!find_work<kHidden / (kWarpsN * kRows * kDownGroups), kCols>(dispatch, flags, base, jobs, w)) { return; }
+    const int expert = w.expert, first = w.first, count = w.count;
+    const int groups = (count + 7) / 8;
+    const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+    const int q = (lane >> 2) & 3, r8 = (lane & 3) + 4 * (lane >> 4);
+    constexpr int kSupers = kIntermediate / 256, kSteps = kDownGroups * kSupers;
+    const int r0 = w.row_block * (kWarpsN * kRows * kDownGroups) + warp * kRows * kDownGroups;
+    const std::uint8_t* rows = record_of(source, job_records, expert, w.job) + g.down_offset +
+                               static_cast<std::size_t>(r0 + r8) * kRowB;
+    const auto at = [&](int step) { return rows + static_cast<std::size_t>(step / kSupers) * kRows * kRowB +
+                                           (step % kSupers) * kSuper; };
+    Nvfp4Raw raw = nvfp4_load(at(0), q);
+#pragma unroll
+    for (int i = tid; i < kCols * kH16; i += kThreadsN) {
+        const int c = i / kH16, m = i % kH16;
+        if (c >= 8 * groups) { continue; }
+        uint4 a = make_uint4(0, 0, 0, 0), b = a;
+        if (c < count) {
+            const auto* p = reinterpret_cast<const float4*>(h_rows + static_cast<std::size_t>(first + c) * kIntermediate + 16 * m);
+            a = f32x8_to_f16x8(p[0], p[1]);
+            b = f32x8_to_f16x8(p[2], p[3]);
+        }
+        store16(a, b, xs + c * kDownLd + 16 * m);
+    }
+    __syncthreads();
+    float acc[G][8] = {};
+    const float factor_d = __ldg(source.expert_scales + 3 * expert + 2);
+    const __half* xq     = xs + r8 * kDownLd + 64 * q;
+    int columns_of[G][2]; // the output columns of the lane's two sums of each group (entries of the job)
+#pragma unroll
+    for (int gi = 0; gi < G; ++gi) {
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            const int col     = 8 * gi + ((2 * q + e) & 4) + (lane & 2) + e;
+            columns_of[gi][e] = dispatch.entries[first + (col < count ? col : 0)];
+        }
+    }
+#pragma unroll 1
+    for (int step = 0; step < kSteps; ++step) {
+        const Nvfp4Raw next = nvfp4_load(at(step + 1 < kSteps ? step + 1 : step), q);
+        mma_block<false, G>(raw, nullptr, xq + 256 * (step % kSupers), kDownLd, groups, acc, nullptr);
+        raw = next;
+        if (step % kSupers != kSupers - 1) { continue; }
+        const int rg = r0 + kRows * (step / kSupers);
+#pragma unroll
+        for (int gi = 0; gi < G; ++gi) {
+            if (gi >= groups) { continue; }
+            reduce8(acc[gi]);
+#pragma unroll
+            for (int e = 0; e < 2; ++e) { // the lane's two sums of the eight (2q, 2q + 1)
+                const int i   = 2 * q + e;
+                const int r   = rg + (lane & 1) + (i & 2) + 4 * (lane >> 4);
+                const int col = 8 * gi + (i & 4) + (lane & 2) + (i & 1);
+                if (col < count) {
+                    reinterpret_cast<std::uint16_t*>(outputs)[static_cast<std::size_t>(columns_of[gi][e]) * kHidden + r] =
+                        canon::f32_to_bf16_rn(__fmul_rn(own(acc[gi], q, e), factor_d));
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { acc[gi][i] = 0.0F; }
+        }
+    }
+}
+
+} // namespace narrow
+
 } // namespace marlin
 
 template <QType F>
@@ -2704,7 +3007,20 @@ void experts_qwen4_a3b(QType gate_up, QType down, const __nv_bfloat16* x, const 
         const int widest = std::min(limit, columns);
         return std::min(n * ((widest + cols - 1) / cols), (columns * top_k + cols - 1) / cols + n);
     };
-    if (narrow_gate_up) {
+    // NVFP4 calls of at most 16 columns: the two-warp-a-group kernels, one launch each (CPU-served jobs skipped, so a
+    // job the GPU computes has the same bits whether or not the CPU serves others).
+    const bool nvfp4_narrow_call = nvfp4 && down == QType::GGML_NVFP4 && !nvfp4_rs && columns <= 16 &&
+                                   nvfp4_narrow_enabled();
+    if (nvfp4_narrow_call) {
+        if (columns <= 8) {
+            marlin::narrow::gate_up_kernel<1><<<kIntermediate / 16 * jobs, 64, 0, stream>>>(
+                x, dispatch, source, record, top_k, job_records, flags, base, jobs, h_rows);
+        } else {
+            marlin::narrow::gate_up_kernel<2><<<kIntermediate / 32 * jobs, 128, 0, stream>>>(
+                x, dispatch, source, record, top_k, job_records, flags, base, jobs, h_rows);
+        }
+        check("narrow gate/up (NVFP4)");
+    } else if (narrow_gate_up) {
         constexpr int kRowBlocks = kIntermediate / (marlin::kWarps * marlin::kRows);
         for (int b = base; b < base + jobs; b += marlin::kMaxJobs) {
             const int n = std::min(marlin::kMaxJobs, base + jobs - b);
@@ -2893,7 +3209,16 @@ void experts_qwen4_a3b(QType gate_up, QType down, const __nv_bfloat16* x, const 
         }
     }
     check("gate/up");
-    if (narrow_down) {
+    if (nvfp4_narrow_call) {
+        if (columns <= 8) {
+            marlin::narrow::down_kernel<1><<<kHidden / 64 * jobs, 64, 0, stream>>>(
+                dispatch, source, record, job_records, flags, base, jobs, h_rows, outputs);
+        } else {
+            marlin::narrow::down_kernel<2><<<kHidden / 128 * jobs, 128, 0, stream>>>(
+                dispatch, source, record, job_records, flags, base, jobs, h_rows, outputs);
+        }
+        check("narrow down (NVFP4)");
+    } else if (narrow_down) {
         constexpr int kRowBlocks = kHidden / (marlin::kWarps * marlin::kRows * marlin::kDownGroups);
         const bool wide          = columns * top_k > 16 * kExperts; // more than 16 columns an expert on average
         const auto launch        = [&](auto kernel, int cols) {

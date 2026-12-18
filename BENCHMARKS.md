@@ -7,7 +7,9 @@ are stored, re-measured on 2026-12-12 against the earlier release on the same di
 Section 13: release `0.24.0-v100-qwen4.5`, which runs background NVMe checkpoint writes beside decode
 and pauses them only during prefill, measured on 2026-12-13 against the earlier `idle` behaviour on the
 same card and disk. Section 14: release `0.24.0-v100-qwen4.6`, which adds NVFP4 routed experts and
-multi-session batched decoding (`--mtp-rows-verify`), measured on 2026-12-16 and 2026-12-17. Every figure was measured over the HTTP API of a running `ninfer-serve` instance
+multi-session batched decoding (`--mtp-rows-verify`), measured on 2026-12-16 and 2026-12-17. Section 15:
+release `0.24.0-v100-qwen4.7`, which computes the NVFP4 model file with 16-bit activations (W4A16) at every
+width, re-measured in full for both model files on 2026-12-18. Every figure was measured over the HTTP API of a running `ninfer-serve` instance
 on the hardware below. Raw records
 live in [docs/benchmarks/v100-qwen4/data/](docs/benchmarks/v100-qwen4/data/). The tables in
 sections 3, 4 and 7 are generated from those files by `tools/v100/qwen4_bench.py report`; the
@@ -27,6 +29,7 @@ remaining tables are assembled from the same files by hand.
 12. [Release 0.24.0-v100-qwen4.4: images and video](#12-release-0240-v100-qwen44-images-and-video)
 13. [Release 0.24.0-v100-qwen4.5: checkpoint writes beside decode](#13-release-0240-v100-qwen45-checkpoint-writes-beside-decode)
 14. [Release 0.24.0-v100-qwen4.6: NVFP4 and sessions decoded together](#14-release-0240-v100-qwen46-nvfp4-and-sessions-decoded-together)
+15. [Release 0.24.0-v100-qwen4.7: NVFP4 with 16-bit activations](#15-release-0240-v100-qwen47-nvfp4-with-16-bit-activations)
 
 ## 1. Conditions
 
@@ -581,9 +584,6 @@ percent below the nominal lengths with this tokenizer. Every reply in every tabl
   NVFP4 checkpoint and Unsloth's UD-Q6_K_XL, using `deploy/v100-qwen4/serve.sh` and its profiles, with the
   NVMe checkpoint tier on. Copy drafts (`--ngram-draft-tokens 15`) are on in `one-session` and `two-sessions`
   only, not in `four-sessions` or `eight-sessions`.
-- **Concurrent requests before/after:** the "before" runs were measured on 2026-12-16 with the build before
-  the multi-session changes and without `--mtp-rows-verify`, using the same profile flags; the "after" runs
-  are this release's multi-session runs on 2026-12-17 with `--mtp-rows-verify`.
 - **1M context:** NVFP4, one session started by hand with `--max-context 1048576 --kv-capacity 1048576`
   (no profile ships this), measured 2026-12-16 on the release build.
 
@@ -688,22 +688,21 @@ NVFP4 decodes at 159 tok/s against 63 tok/s for Q6).
 | `eight-sessions`, 8 x 2,048 | 3.5 / 3.4 / 3.3 / 3.2 / 3.4 / 3.3 / 3.5 / 3.4 s | 4,467 (26.7) | 51 / 50 / 51 / 52 / 50 / 51 / 51 / 50 | 406 |
 | `eight-sessions`, 8 x 30,000 | 35.0 / 35.1 / 35.7 / 35.4 / 35.5 / 35.2 / 35.3 / 35.8 s | 6,591 (39.4) | 40 / 40 / 42 / 40 / 41 / 39 / 40 / 43 | 324 |
 
-### Concurrent requests: total decode tok/s across sessions, before and after
+### Concurrent requests: total decode tok/s across sessions
 
 Each session sends a different prompt of the given length; total is the sum of the sessions' decode speeds
-("decode tok/s, all"). Before-runs were measured on 2026-12-16 (build before the multi-session changes,
-without `--mtp-rows-verify`), after-runs on 2026-12-17 (this release, with `--mtp-rows-verify`).
+("decode tok/s, all"), measured on 2026-12-17 with `--mtp-rows-verify`.
 
-| Profile, sessions x prompt | NVFP4 before | NVFP4 after | Q6 before | Q6 after |
-|---|---|---|---|---|
-| `two-sessions`, 2 x 2K | 152 | 257 | 135 | 230 |
-| `two-sessions`, 2 x 30K | 170 | 268 | 164 | 251 |
-| `two-sessions`, 2 x 121K | 162 | 241 | 134 | 171 |
-| `four-sessions`, 4 x 2K | 238 | 372 | 248 | 341 |
-| `four-sessions`, 4 x 30K | 241 | 366 | 215 | 296 |
-| `four-sessions`, 4 x 121K | 229 | 339 | 138 | 163 |
-| `eight-sessions`, 8 x 2K | 342 | 432 | 324 | 406 |
-| `eight-sessions`, 8 x 30K | 340 | 428 | 272 | 324 |
+| Profile, sessions x prompt | NVFP4 | Q6 |
+|---|---|---|
+| `two-sessions`, 2 x 2K | 257 | 230 |
+| `two-sessions`, 2 x 30K | 268 | 251 |
+| `two-sessions`, 2 x 121K | 241 | 171 |
+| `four-sessions`, 4 x 2K | 372 | 341 |
+| `four-sessions`, 4 x 30K | 366 | 296 |
+| `four-sessions`, 4 x 121K | 339 | 163 |
+| `eight-sessions`, 8 x 2K | 432 | 406 |
+| `eight-sessions`, 8 x 30K | 428 | 324 |
 
 ### Profiles compared, one request at a time
 
@@ -740,8 +739,255 @@ Data: [docs/benchmarks/v100-qwen4/data/qwen4.6/](docs/benchmarks/v100-qwen4/data
 - `nvfp4-` and `q6-` files (all `.jsonl`): `two-single`, `two-decode-set`, `two-decode-ctx-2k-121k`,
   `two-decode-ctx-261k-512k`, `two-multi`, `one-single`, `four-single`, `four-multi`, `eight-single`,
   `eight-multi`
-- `concurrent-before/`: `nvfp4-2x524k.jsonl`, `nvfp4-4x262k.jsonl`, `nvfp4-8x65k.jsonl`, `q6-2x524k.jsonl`,
-  `q6-4x262k.jsonl`, `q6-8x65k.jsonl`
 - `nvfp4-one-million-context.jsonl`
+
+They print as tables with `tools/v100/qwen4_bench.py report FILE...`.
+
+## 15. Release 0.24.0-v100-qwen4.7: NVFP4 with 16-bit activations
+
+### Conditions and method
+
+Card: Tesla V100-PCIe-32GB, ECC off, memory clock raised from 877 MHz to 1,053 MHz. Host: Ryzen 9 5950X, 62.7 GiB RAM, NVMe drive. All runs were measured on 2026-12-18 through the HTTP API with the flags of `deploy/v100-qwen4/serve.sh` and the NVMe checkpoint tier on.
+
+Prompts are wikitext-2 text with an invented fact and a question, as in section 2. Token counts are a few percent below the nominal lengths with this tokenizer. Every reply in every table below was correct.
+
+- `deploy/v100-qwen4/serve.sh` reads the expert format from the model file and picks the matching contexts: up to 1,048,576 tokens per session on NVFP4 and 524,288 on UD-Q6_K_XL.
+- Copy drafts (`--ngram-draft-tokens 15`) are on in `one-session` and `two-sessions`, and off in `four-sessions` and `eight-sessions`. Multi-session profiles pass `--prefill-decode-share 50`.
+- The `eight-sessions` profile was measured on two separate server starts (first start, second start) for both model files.
+
+### One request at a time, cold prompts (`two-sessions` profile)
+
+| Prompt (tokens: NVFP4 / Q6) | NVFP4 TTFT | NVFP4 tok/s (TFLOPS) | NVFP4 decode | Q6 TTFT | Q6 tok/s (TFLOPS) | Q6 decode |
+|---|---|---|---|---|---|---|
+| 2K (1,960 / 1,959) | 0.45 s | 4,373 (26.2) | 199 | 0.43 s | 4,587 (27.4) | 209 |
+| 8K (7,604 / 7,605) | 1.25 s | 6,069 (36.3) | 210 | 1.18 s | 6,438 (38.5) | 216 |
+| 30K (29,501 / 29,502) | 4.35 s | 6,782 (40.6) | 207 | 4.39 s | 6,723 (40.2) | 206 |
+| 60K (57,411 / 57,411) | 7.94 s | 7,233 (43.3) | 195 | 8.19 s | 7,012 (41.9) | 193 |
+| 121K (115,270 / 115,268) | 16.39 s | 7,034 (42.1) | 186 | 17.46 s | 6,601 (39.5) | 166 |
+| 260K (243,677 / 243,677) | 36.78 s | 6,625 (39.6) | 205 | 39.30 s | 6,201 (37.1) | 156 |
+| 500K (469,666 / 469,669) | 79.03 s | 5,943 (35.5) | 173 | 85.99 s | 5,462 (32.7) | 121 |
+
+Warm turn on a cached ~30K conversation (3,686 new tokens): NVFP4 0.80 s (29,758 cached tokens), Q6 0.88 s (29,756 cached tokens).
+
+### Decoding, one request (`two-sessions`)
+
+| Workload | NVFP4 tok/s | Q6 tok/s |
+|---|---|---|
+| 24 varied prompts, greedy, 256 tokens (mean, median, range) | 203.5, 197.2 (139.7-296.1) | 201.9, 189.6 (146.7-283.4) |
+| Edited 98-line file, greedy, exact | 618.4 | 570.7-571.8 |
+| Python package, temperature 0.6 | 210.0 | 204.7-205.0 |
+| Math with thinking, greedy | 228.3-228.5 | 191.8-192.3 |
+| Story, temperature 0.6 | 134.2 | 130.7-130.8 |
+
+Sampled cases follow different text on each model file, so compare files on the 24-prompt set.
+
+### Decode by context length, 2K to 500K (`two-sessions`)
+
+Decode tok/s, mean (range) over the answers. The document came from the cache for 177 of 184 answers on both files; the most tokens any answer processed first was 469,695 on NVFP4 and 469,693 on Q6.
+
+| Context (NVFP4 / Q6) | NVFP4: 24 prompts / edit / code / math / story | Q6: 24 prompts / edit / code / math / story |
+|---|---|---|
+| 1,934 / 1,931 | 205 (148-315) / 610 (610-611) / 232 (231-233) / 207 (201-214) / 132 | 201 (142-272) / 554 (548-559) / 245 (243-247) / 210 (208-212) / 134 (133-136) |
+| 7,571 / 7,571 | 201 (140-311) / 607 (605-608) / 222 (221-224) / 206 / 134 | 195 (131-273) / 559 (558-559) / 232 (227-238) / 198 / 129 |
+| 29,470 / 29,473 | 194 (139-283) / 595 (592-598) / 243 (240-246) / 217 / 127 (124-129) | 186 (135-243) / 541 (540-542) / 225 (221-229) / 197 / 132 |
+| 57,380 / 57,382 | 188 (128-287) / 590 (588-592) / 243 (241-244) / 210 (210-211) / 125 (123-127) | 192 (130-301) / 543 (541-546) / 215 (212-218) / 174 (172-175) / 125 (122-127) |
+| 115,237 / 115,234 | 179 (136-258) / 575 / 200 (200-201) / 208 / 121 | 175 (125-267) / 518 (506-529) / 191 (189-192) / 194 (190-198) / 123 (122-123) |
+| 243,645 / 243,647 | 168 (142-232) / 543 / 210 / 189 / 127 | 141 (108-195) / 397 / 166 / 187 / 114 |
+| 469,638 / 469,636 | 156 (133-207) / 515 / 118 / 174 / 112 | 113 (84-155) / 261 / 108 / 110 / 87 |
+
+NVFP4 experts take 16.87 GiB of VRAM against 24.61 GiB for Q6. That leaves about 9.6 GB free for the attention cache on NVFP4 before it borrows expert slots from VRAM.
+
+### Concurrent requests: `two-sessions` (1 and 2 requests at once, 2K to 500K)
+
+| Prompt tokens each | Sessions | NVFP4 first token, each | NVFP4 prompt tok/s (TFLOPS) | NVFP4 decode, each (all) | Q6 first token, each | Q6 prompt tok/s (TFLOPS) | Q6 decode, each (all) |
+|---|---|---|---|---|---|---|---|
+| 2,048 | 1 | 0.5 s | 3,934 (23.5) | 193 (193) | 0.6 s | 3,594 (21.5) | 175 (175) |
+| 2,048 | 2 | 0.8 / 0.8 s | 4,861 (29.1) | 127 / 133 (260) | 0.8 / 0.8 s | 4,791 (28.7) | 111 / 114 (226) |
+| 30,000 | 1 | 4.4 s | 6,715 (40.2) | 227 (227) | 4.4 s | 6,666 (39.9) | 196 (196) |
+| 30,000 | 2 | 8.1 / 8.1 s | 7,260 (43.4) | 132 / 134 (266) | 8.5 / 8.5 s | 6,939 (41.5) | 120 / 123 (243) |
+| 121,000 | 1 | 16.4 s | 7,034 (42.1) | 205 (205) | 17.6 s | 6,564 (39.3) | 165 (165) |
+| 121,000 | 2 | 33.3 / 33.3 s | 6,926 (41.4) | 112 / 114 (226) | 36.5 / 36.6 s | 6,297 (37.7) | 82 / 82 (164) |
+| 500,000 | 1 | 78.8 s | 5,959 (35.6) | 162 (162) | 86.3 s | 5,441 (32.5) | 117 (117) |
+| 500,000 | 2 | 170.1 / 160.6 s | 5,522 (33.0) | 131 / 27 (158) | 193.2 / 193.0 s | 4,861 (29.1) | 42 / 44 (86) |
+
+In the concurrent tables, "decode tok/s, each" is a session's own average over its answer. Sessions that finish reading early decode at the reduced share until the others finish, giving rows like `131 / 27` or `47 / 49 / 17 / 17`.
+
+### A short request beside a long prompt
+
+One session reads a 500,000-token prompt on `two-sessions` (`--prefill-decode-share 50`) while the other session sends short requests.
+
+| Short request | NVFP4 first token | NVFP4 decode tok/s | Q6 first token | Q6 decode tok/s |
+|---|---|---|---|---|
+| On an idle server | 0.1 s | 101.4 | 0.1 s | 125.7 |
+| Beside the long prompt (run 1) | 2.5 s | 46.1 | 2.7 s | 23.4 |
+| Beside the long prompt (run 2) | 2.6 s | 47.0 | 2.9 s | 22.5 |
+| Beside the long prompt (run 3) | 2.7 s | 49.0 | 3.0 s | 21.6 |
+
+The 500,000-token prompt itself while serving the short requests:
+
+| File | Prompt tokens | First token | Prompt tok/s (TFLOPS) | Decode tok/s | Reply |
+|---|---|---|---|---|---|
+| NVFP4 | 500,000 | 84.4 s | 5,568 (33.3) | 140 | correct |
+| Q6 | 500,000 | 98.2 s | 4,785 (28.6) | 90 | correct |
+
+### A shared attention cache (NVFP4)
+
+On `two-sessions` (2 x 1,048,576 sharing 1,310,720 tokens), one session sends a 1,000,000-token prompt and 30 s later the second session sends a 200,000-token prompt.
+
+| Prompt tokens | Sessions | First token | Prompt tok/s (TFLOPS) | Decode tok/s | Reply |
+|---|---|---|---|---|---|
+| 1,000,000 | 1 | 256.3 s | 3,655 (21.9) | 74 | correct |
+| 200,000 | 1 | 86.8 s | 2,177 (13.0) | 14 | correct |
+
+### Concurrent requests: `four-sessions` and `eight-sessions`
+
+**NVFP4:**
+
+| Profile, sessions x prompt | First token, each | Prompt tok/s, all (TFLOPS) | Decode tok/s, each | Decode tok/s, all |
+|---|---|---|---|---|
+| `four-sessions`, 4 x 2,048 | 1.5 / 1.6 / 1.6 / 1.5 s | 4,822 (28.8) | 87 / 88 / 87 / 90 | 352 |
+| `four-sessions`, 4 x 30,000 | 16.4 / 16.5 / 16.5 / 16.4 s | 7,151 (42.8) | 94 / 87 / 89 / 87 | 358 |
+| `four-sessions`, 4 x 121,000 | 66.5 / 66.5 / 66.4 / 66.4 s | 6,933 (41.5) | 79 / 81 / 78 / 80 | 318 |
+| `four-sessions`, 4 x 300,000 | 196.3 / 196.1 / 185.3 / 185.1 s | 5,720 (34.2) | 47 / 49 / 17 / 17 | 130 |
+| `eight-sessions`, 8 x 2,048 (first start) | 3.0 / 3.2 / 3.0 / 3.1 / 3.2 / 3.1 / 3.0 / 3.2 s | 4,878 (29.2) | 55 / 55 / 56 / 55 / 55 / 54 / 55 / 55 | 440 |
+| `eight-sessions`, 8 x 2,048 (second start) | 3.0 / 3.2 / 3.0 / 3.1 / 3.2 / 3.0 / 3.1 / 3.2 s | 4,908 (29.3) | 52 / 51 / 52 / 51 / 51 / 52 / 51 / 51 | 412 |
+| `eight-sessions`, 8 x 30,000 (first start) | 32.7 / 32.8 / 32.7 / 32.6 / 32.6 / 32.8 / 32.6 / 32.5 s | 7,196 (43.0) | 52 / 52 / 52 / 52 / 52 / 52 / 51 / 53 | 414 |
+| `eight-sessions`, 8 x 30,000 (second start) | 32.6 / 32.6 / 32.6 / 32.7 / 32.7 / 32.8 / 32.8 / 32.8 s | 7,192 (43.0) | 54 / 54 / 53 / 54 / 53 / 53 / 54 / 54 | 429 |
+| `eight-sessions`, 8 x 121,000 (first start) | 143.0 / 142.8 / 142.7 / 154.0 / 153.8 / 142.4 / 142.4 / 153.6 s | 5,989 (35.8) | 16 / 16 / 15 / 42 / 41 / 15 / 15 / 40 | 200 |
+
+**Q6 (UD-Q6_K_XL):**
+
+| Profile, sessions x prompt | First token, each | Prompt tok/s, all (TFLOPS) | Decode tok/s, each | Decode tok/s, all |
+|---|---|---|---|---|
+| `four-sessions`, 4 x 2,048 | 1.6 / 1.6 / 1.6 / 1.7 s | 4,718 (28.2) | 85 / 89 / 92 / 88 | 353 |
+| `four-sessions`, 4 x 30,000 | 17.0 / 16.9 / 16.9 / 16.8 s | 6,949 (41.6) | 75 / 80 / 71 / 72 | 298 |
+| `four-sessions`, 4 x 121,000 | 75.3 / 86.7 / 86.2 / 86.4 s | 5,318 (31.8) | 19 / 49 / 46 / 48 | 162 |
+| `eight-sessions`, 8 x 2,048 (first start) | 3.3 / 3.5 / 3.3 / 3.3 / 3.5 / 3.4 / 3.4 / 3.4 s | 4,483 (26.8) | 50 / 49 / 50 / 49 / 50 / 49 / 49 / 49 | 396 |
+| `eight-sessions`, 8 x 2,048 (second start) | 3.5 / 3.4 / 3.3 / 3.3 / 3.5 / 3.3 / 3.3 / 3.4 s | 4,510 (27.0) | 50 / 50 / 50 / 50 / 50 / 52 / 51 / 50 | 404 |
+| `eight-sessions`, 8 x 30,000 (first start) | 51.6 / 51.1 / 51.2 / 51.7 / 51.9 / 51.1 / 51.3 / 51.5 s | 4,550 (27.2) | 41 / 40 / 40 / 42 / 43 / 40 / 40 / 40 | 326 |
+| `eight-sessions`, 8 x 30,000 (second start) | 49.9 / 49.6 / 49.8 / 49.6 / 49.4 / 49.7 / 50.0 / 50.2 s | 4,705 (28.1) | 41 / 40 / 40 / 40 / 40 / 40 / 42 / 43 | 326 |
+
+With eight 30,000-token sessions, Q6 prompt speed depends on how much of the 20.35 GiB n-gram table fits in 62.7 GiB RAM beside the experts; the rest streams from NVMe.
+
+### Concurrent requests: total decode tok/s across sessions
+
+Each session sends a different prompt of the given length; total is the sum of the sessions' decode speeds. Eight-session rows show both starts (first / second). A dash means the prompt is longer than that profile's context for the file.
+
+| Profile, sessions x prompt | NVFP4 | Q6 |
+|---|---|---|
+| `two-sessions`, 2 x 2K | 260 | 226 |
+| `two-sessions`, 2 x 30K | 266 | 243 |
+| `two-sessions`, 2 x 121K | 226 | 164 |
+| `two-sessions`, 2 x 500K | 158 | 86 |
+| `four-sessions`, 4 x 2K | 352 | 353 |
+| `four-sessions`, 4 x 30K | 358 | 298 |
+| `four-sessions`, 4 x 121K | 318 | 162 |
+| `four-sessions`, 4 x 300K | 130 | — |
+| `eight-sessions`, 8 x 2K | 440 / 412 | 396 / 404 |
+| `eight-sessions`, 8 x 30K | 414 / 429 | 326 / 326 |
+| `eight-sessions`, 8 x 121K | 200 | — |
+
+### Profiles compared, one request at a time
+
+`four-sessions` and `eight-sessions` run without n-gram copy drafts, so the edited-file case is slower there than on `one-session` and `two-sessions`.
+
+**NVFP4:**
+
+| Profile | 30K prompt | 121K prompt | Warm turn (~30K) | Edit | Math | Code | Story |
+|---|---|---|---|---|---|---|---|
+| `one-session` | 4.43 s (6,664 tok/s) | 16.40 s (7,030 tok/s) | 0.82 s | 619.0-619.5 | 226.7-227.4 | 209.0-209.3 | 103.7-134.0 |
+| `two-sessions` | 4.35 s (6,782 tok/s) | 16.39 s (7,034 tok/s) | 0.80 s | 618.4 | 228.3-228.5 | 210.0 | 134.2 |
+| `four-sessions` | 4.43 s (6,661 tok/s) | 16.42 s (7,020 tok/s) | 0.84 s | 369.5-369.6 | 228.9 | 209.7-210.3 | 134.1-134.2 |
+| `eight-sessions` (first start) | 4.68 s (6,298 tok/s) | — | 0.82 s | 369.2-369.5 | 228.2-228.7 | 209.8-210.1 | 134.0-134.1 |
+| `eight-sessions` (second start) | 4.61 s (6,395 tok/s) | — | 0.86 s | 369.5-369.6 | 228.7-228.9 | 209.8-210.0 | 133.9-134.0 |
+
+**Q6 (UD-Q6_K_XL):**
+
+| Profile | 30K prompt | 121K prompt | Warm turn (~30K) | Edit | Math | Code | Story |
+|---|---|---|---|---|---|---|---|
+| `one-session` | 5.03 s (5,869 tok/s) | 17.28 s (6,671 tok/s) | 0.83 s | 569.5-570.4 | 192.0-192.5 | 168.6-204.1 | 121.8-129.1 |
+| `two-sessions` | 4.39 s (6,723 tok/s) | 17.46 s (6,601 tok/s) | 0.88 s | 570.7-571.8 | 191.8-192.3 | 204.7-205.0 | 130.7-130.8 |
+| `four-sessions` | 4.75 s (6,217 tok/s) | 17.64 s (6,534 tok/s) | 0.87 s | 346.0-346.1 | 191.4-192.5 | 205.6-206.9 | 118.9-128.9 |
+| `eight-sessions` (first start) | 4.96 s (5,945 tok/s) | — | 0.89 s | 333.5-337.1 | 179.6-185.9 | 195.2-198.9 | 121.2-123.9 |
+| `eight-sessions` (second start) | 5.87 s (5,031 tok/s) | — | 0.93 s | 334.0-335.7 | 135.1-185.2 | 195.4-195.8 | 121.9-124.0 |
+
+### Decoding with 750K and 1M tokens of context (NVFP4)
+
+Measured on the `one-session` profile. Decode tok/s, mean (range) over the answers. The document came from the cache for 22 of 24 answers; the most tokens any answer processed first was 936,828.
+
+| Context | 24 varied prompts | Edited file | Code | Math | Story |
+|---|---|---|---|---|---|
+| 703,247 | 133 (111-183) | 490 | 170 | 153 | 93 |
+| 936,771 | 124 (97-165) | 386 | 147 | 142 | 87 |
+
+### One million tokens of context (NVFP4, one session)
+
+Cold nominal 1,000,000-token prompt on the `one-session` profile. VRAM in use at the end: 31,862 MiB of 32,768.
+
+| Prompt tokens | Sessions | First token | Prompt tok/s (TFLOPS) | Decode tok/s | Reply |
+|---|---|---|---|---|---|
+| 1,000,000 | 1 | 207.2 s | 4,520 (27.0) | 84 | correct |
+
+### Images and video
+
+Measured with `tools/v100/qwen4_vision_check.py` on `two-sessions` with `NINFER_VISION=1`. NVFP4 was checked on the final build; UD-Q6_K_XL was checked earlier the same day, before the NVFP4 kernel and profile work, with no later change to its code path.
+
+Unsloth's `mmproj-BF16.gguf` (902,822,144 bytes) was added with `tools.convert.add_mmproj` (333 vision objects, every text weight copied unchanged; NVFP4 output is 23,369,526,016 bytes / 23.4 GB against 22.5 GB text-only; `.ngram` unchanged). Every check passed on both files (23 records each, no failure). The suite tests five images and a 24-frame video three times each (18 of 18), three images in one prompt, a follow-up question, an image after a 30K-token document, and images during text decode.
+
+Time to first token for a new image or video (not cached):
+
+| Case | NVFP4 | Q6 |
+|---|---|---|
+| `card.png` (1,064 prompt tokens) | 0.87 s | 0.78 s |
+| `chart.png` (919) | 0.60 s | 0.60 s |
+| `invoice.png` (337) | 0.34 s | 0.37 s |
+| `small.png` (118) | 0.26 s | 0.27 s |
+| `big.jpg` (2,076) | 1.17 s | 1.15 s |
+| `ball.mp4` (24 frames, 720) | 0.52 s | 0.57 s |
+
+Three images in one prompt (2,260 prompt tokens): first token in 1.15 s (NVFP4) and 1.08 s (Q6). An image after a 30K-token document (29,772 prompt tokens): 5.35 s (NVFP4) and 5.28 s (Q6). Encoding on NVFP4 took 322.7 ms for 1,024 image tokens, 198.2 ms for 880, and 140.0 ms for 300; 852 MiB of the tower streams into expert memory lent for the moment.
+
+Decode speed of a 900-token text answer:
+
+| Condition | NVFP4 tok/s | Q6 tok/s |
+|---|---|---|
+| Alone | 138.3-139.5 | 142.8-143.2 |
+| While four image questions arrived | 112.2-121.4 | 123.2-123.3 |
+| While four text questions arrived | 123.4-131.0 | 131.6-132.4 |
+
+### Kernel timings and dense-layer error (NVFP4 W4A16)
+
+One routed-expert layer (`bench/ops/offloaded_moe_bench`): every token column routed to 8 of 256 experts (2048 x 512 per expert), microseconds per call, median of 40. "Independent" picks experts per column on its own; "shared" shares 60% of the routing logits' spread (`NINFER_BENCH_SHARE=0.6`), matching drafted tokens of one sentence.
+
+| Token columns | 1 | 2 | 3 | 4 | 5 | 6 | 8 | 12 | 16 |
+|---|---|---|---|---|---|---|---|---|---|
+| NVFP4, shared routing | 43.0 | 69.6 | 72.7 | 93.2 | 108.5 | 111.6 | 116.7 | 141.3 | 155.6 |
+| NVFP4, independent routing | 43.0 | 69.6 | 103.4 | 113.7 | 139.3 | 162.8 | 183.3 | 272.4 | 338.9 |
+| UD-Q6_K_XL (Q6_K), shared routing | 55.3 | 68.6 | 79.9 | 97.3 | 130.0 | 121.9 | 145.4 | 182.3 | 247.8 |
+| UD-Q6_K_XL (Q6_K), independent routing | 55.3 | 75.8 | 100.4 | 127.0 | 159.7 | 180.2 | 233.5 | 318.5 | 416.8 |
+
+Dense Q8_0 layers of the NVFP4 file (scaled-FP16 activations against an exact BF16 reference) have relative L2 error 1.53e-3 to 1.68e-3, against 3.6e-3 to 3.9e-3 with 8-bit activations. FP32 heads with 1,013 and 4,109 rows (K = 512, 2048 and 4096) have error 5.5e-8 to 7.4e-8, against 3.6e-3 to 4.2e-3 for 8-bit activations.
+
+### Repeatability against the expert cache
+
+Measured on 2026-12-18 with `tools/v100/qwen4_repeat_probe.py` (twelve fixed prompts, greedy, 300 tokens, one request at a time, two passes per server) before the small-call kernels were added (which use the same arithmetic). By default, a verification call's missing NVFP4 experts are copied to the GPU and computed on the FP16 tensor cores; `NINFER_NVFP4_CPU_VERIFY=1` hands them to the CPU instead.
+
+| Server | Experts in VRAM | Answers equal to the full-cache server's | Two passes equal |
+|---|---|---|---|
+| Full cache | 10,239 / 10,240 | 12 / 12 (reference) | yes |
+| `--expert-cache-mib 11000` (65,536-token context) | 6,518 / 10,240 (63.7%) | 12 / 12 | yes |
+| The same with `NINFER_NVFP4_CPU_VERIFY=1` | 6,518 / 10,240 (63.7%) | 0 / 12 and 2 / 12 (first, second pass) | no |
+
+In every NVFP4 benchmark of this release, the expert cache was full at start (10,239 of 10,240 experts in VRAM on all four profiles) and the CPU served none. One-token decode uses FP32 fused multiply-adds and multi-token calls use FP16 tensor cores, so the same prompt can give slightly different text alone and beside other requests; both are valid.
+
+Raw answers: [docs/benchmarks/v100-qwen4/data/qwen4.7/repeatability/](docs/benchmarks/v100-qwen4/data/qwen4.7/repeatability/) (`full-1.json`, `full-2.json`, `small-1.json`, `small-2.json`, `smallcpu-1.json`, `smallcpu-2.json`).
+
+### Data files
+
+Data: [docs/benchmarks/v100-qwen4/data/qwen4.7/](docs/benchmarks/v100-qwen4/data/qwen4.7/):
+
+- `nvfp4-` and `q6-` files (all `.jsonl`): `two-decode-set`, `two-single`, `two-decode-ctx-2k-121k`, `two-decode-ctx-261k-512k`, `two-multi`, `two-beside`, `two-beside-long`, `one-single`, `four-single`, `four-multi`, `eight-single`, `eight-multi`, `eight-single-r2`, `eight-multi-r2`, `vision`
+- NVFP4 only: `nvfp4-two-pool-1m.jsonl`, `nvfp4-two-pool-200k.jsonl`, `nvfp4-one-decode-ctx-750k-1m.jsonl`, `nvfp4-one-million-context.jsonl`
+- `repeatability/`: `full-1.json`, `full-2.json`, `small-1.json`, `small-2.json`, `smallcpu-1.json`, `smallcpu-2.json`
 
 They print as tables with `tools/v100/qwen4_bench.py report FILE...`.

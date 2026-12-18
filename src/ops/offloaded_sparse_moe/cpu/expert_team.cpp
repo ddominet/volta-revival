@@ -43,6 +43,8 @@ struct CpuExpertTeam::Impl {
     std::vector<float> xd;       // [job][col][x_groups]
     std::vector<std::int8_t> hq; // [job][col][intermediate]
     std::vector<float> hd;       // [job][col][h_groups]
+    std::vector<float> xf;       // A16 records: [job][col][hidden], x widened to FP32
+    std::vector<float> hf;       // A16 records: [job][col][intermediate], h in FP32
     std::vector<RecordGeometry> geometry; // [job]
     struct JobGroup {
         int first_job  = 0;
@@ -99,6 +101,12 @@ struct CpuExpertTeam::Impl {
             if (c >= job.ncols) { continue; }
             const int slice_groups = geometry[static_cast<std::size_t>(j)].hidden / canon::kA8Values / kSlices;
             const int g0           = slice * slice_groups;
+            if (detail::is_a16_format(geometry[static_cast<std::size_t>(j)].gate_up)) {
+                detail::widen_bf16(job.x[c] + static_cast<std::size_t>(g0) * canon::kA8Values,
+                                   slice_groups * canon::kA8Values,
+                                   xf.data() + column(j, c) * hidden + static_cast<std::size_t>(g0) * canon::kA8Values);
+                continue;
+            }
             detail::quantize_bf16(job.x[c] + static_cast<std::size_t>(g0) * canon::kA8Values,
                                   slice_groups * canon::kA8Values,
                                   xq.data() + column(j, c) * hidden + static_cast<std::size_t>(g0) * canon::kA8Values,
@@ -135,6 +143,15 @@ struct CpuExpertTeam::Impl {
                 }
                 detail::gate_up_unit_q8_many(geom, jobs[static_cast<std::size_t>(j0)].record, xa, col, u, hq_ptr,
                                              hd_ptr);
+            } else if (detail::is_a16_format(geom.gate_up)) {
+                const CpuExpertJob& job = jobs[static_cast<std::size_t>(j0)];
+                const float* xp[kMaxColumns];
+                float* hp[kMaxColumns];
+                for (int c = 0; c < job.ncols; ++c) {
+                    xp[c] = xf.data() + column(j0, c) * hidden;
+                    hp[c] = hf.data() + column(j0, c) * intermediate;
+                }
+                detail::gate_up_unit_a16(isa, geom, job.record, xp, job.ncols, u, hp, job.factors);
             } else {
                 const CpuExpertJob& job = jobs[static_cast<std::size_t>(j0)];
                 detail::A8Act xa[kMaxColumns];
@@ -174,6 +191,12 @@ struct CpuExpertTeam::Impl {
                 }
                 detail::down_rows_q8_many(geom, jobs[static_cast<std::size_t>(j0)].record, ha, col, r0,
                                           r0 + detail::kDownRowsPerItem, y_ptr);
+            } else if (detail::is_a16_format(geom.gate_up)) {
+                const CpuExpertJob& job = jobs[static_cast<std::size_t>(j0)];
+                const float* hp[kMaxColumns];
+                for (int c = 0; c < job.ncols; ++c) { hp[c] = hf.data() + column(j0, c) * intermediate; }
+                detail::down_rows_a16(isa, geom, job.record, hp, job.ncols, r0, r0 + detail::kDownRowsPerItem, job.y,
+                                      job.factors);
             } else {
                 const CpuExpertJob& job = jobs[static_cast<std::size_t>(j0)];
                 detail::A8Act ha[kMaxColumns];
@@ -231,6 +254,8 @@ CpuExpertTeam::CpuExpertTeam(Options options) : impl_(std::make_unique<Impl>()) 
     t.xd.resize(columns * t.x_groups);
     t.hq.resize(columns * t.intermediate);
     t.hd.resize(columns * t.h_groups);
+    t.xf.resize(columns * t.hidden);
+    t.hf.resize(columns * t.intermediate);
     t.geometry.resize(static_cast<std::size_t>(t.max_jobs));
     t.threads.reserve(static_cast<std::size_t>(t.workers - 1));
     for (int w = 1; w < t.workers; ++w) {

@@ -603,6 +603,109 @@ void rows_any(int ncols, const std::uint8_t* matrix, std::size_t row_bytes, int 
     }
 }
 
+// The AVX2 A16 rowdot of NVFP4 records: eight rows at a time, one row per vector lane, so every row keeps
+// row_values_a16's scalar order bit for bit (lo and hi fma chains over values 0-15 and 16-31 from 0, then
+// fma(c, lo) and fma(c1, hi) into lane s % 32, then reduce_lanes). Each sub-block's 32 doubled E2M1 values of the
+// eight rows are widened to FP32 and transposed 8 x 8, so value j of all eight rows is one vector.
+NINFER_AVX2 inline void transpose8(__m256& r0, __m256& r1, __m256& r2, __m256& r3, __m256& r4, __m256& r5, __m256& r6,
+                                   __m256& r7) {
+    const __m256 t0 = _mm256_unpacklo_ps(r0, r1), t1 = _mm256_unpackhi_ps(r0, r1);
+    const __m256 t2 = _mm256_unpacklo_ps(r2, r3), t3 = _mm256_unpackhi_ps(r2, r3);
+    const __m256 t4 = _mm256_unpacklo_ps(r4, r5), t5 = _mm256_unpackhi_ps(r4, r5);
+    const __m256 t6 = _mm256_unpacklo_ps(r6, r7), t7 = _mm256_unpackhi_ps(r6, r7);
+    const __m256 s0 = _mm256_shuffle_ps(t0, t2, 0x44), s1 = _mm256_shuffle_ps(t0, t2, 0xEE);
+    const __m256 s2 = _mm256_shuffle_ps(t1, t3, 0x44), s3 = _mm256_shuffle_ps(t1, t3, 0xEE);
+    const __m256 s4 = _mm256_shuffle_ps(t4, t6, 0x44), s5 = _mm256_shuffle_ps(t4, t6, 0xEE);
+    const __m256 s6 = _mm256_shuffle_ps(t5, t7, 0x44), s7 = _mm256_shuffle_ps(t5, t7, 0xEE);
+    r0 = _mm256_permute2f128_ps(s0, s4, 0x20);
+    r1 = _mm256_permute2f128_ps(s1, s5, 0x20);
+    r2 = _mm256_permute2f128_ps(s2, s6, 0x20);
+    r3 = _mm256_permute2f128_ps(s3, s7, 0x20);
+    r4 = _mm256_permute2f128_ps(s0, s4, 0x31);
+    r5 = _mm256_permute2f128_ps(s1, s5, 0x31);
+    r6 = _mm256_permute2f128_ps(s2, s6, 0x31);
+    r7 = _mm256_permute2f128_ps(s3, s7, 0x31);
+}
+
+// The 16 code bytes of one half-pair (groups 2h, 2h + 1) -> 32 doubled E2M1 values in value order, as FP32, in
+// four vectors of 8 (values 0-7, 8-15, 16-23, 24-31).
+NINFER_AVX2 inline void nvfp4_values_f32(const std::uint8_t* groups, __m256* v) {
+    const __m128i table = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+    const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(groups));
+    const __m128i mask  = _mm_set1_epi8(0x0F);
+    const __m128i lo    = _mm_and_si128(bytes, mask);
+    const __m128i hi    = _mm_and_si128(_mm_srli_epi16(bytes, 4), mask);
+    const __m128i g0    = _mm_shuffle_epi8(table, _mm_unpacklo_epi64(lo, hi)); // values 0-7 | 8-15
+    const __m128i g1    = _mm_shuffle_epi8(table, _mm_unpackhi_epi64(lo, hi)); // values 16-23 | 24-31
+    v[0] = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(g0));
+    v[1] = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(g0, 8)));
+    v[2] = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(g1));
+    v[3] = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(g1, 8)));
+}
+
+template <int NC>
+NINFER_AVX2 void rows_nvfp4_a16(const std::uint8_t* matrix, std::size_t row_bytes, int k, int r0, int r1,
+                                const float* const* acts, float* out) {
+    const int subs = k / 32;
+    alignas(32) __m256 partial[NC][32];
+    for (int r = r0; r + 8 <= r1; r += 8) {
+        for (int c = 0; c < NC; ++c) {
+            for (int l = 0; l < 32; ++l) { partial[c][l] = _mm256_setzero_ps(); }
+        }
+        const std::uint8_t* rows[8];
+        for (int i = 0; i < 8; ++i) { rows[i] = matrix + static_cast<std::size_t>(r + i) * row_bytes; }
+        for (int s = 0; s < subs; ++s) {
+            const std::size_t at = static_cast<std::size_t>(s >> 1) * 36;
+            const int h          = s & 1;
+            __m256 v[8][4]; // [row][values 8q..8q+7]
+            alignas(32) float c0s[8], c1s[8];
+            for (int i = 0; i < 8; ++i) {
+                const std::uint8_t* b = rows[i] + at;
+                nvfp4_values_f32(b + 4 + 16 * h, v[i]);
+                c0s[i] = nvfp4_scale_half(b[2 * h]);
+                c1s[i] = nvfp4_scale_half(b[2 * h + 1]);
+            }
+            // w[j]: value j of the eight rows.
+            __m256 w[32];
+            for (int q = 0; q < 4; ++q) {
+                __m256 t0 = v[0][q], t1 = v[1][q], t2 = v[2][q], t3 = v[3][q];
+                __m256 t4 = v[4][q], t5 = v[5][q], t6 = v[6][q], t7 = v[7][q];
+                transpose8(t0, t1, t2, t3, t4, t5, t6, t7);
+                w[8 * q + 0] = t0;
+                w[8 * q + 1] = t1;
+                w[8 * q + 2] = t2;
+                w[8 * q + 3] = t3;
+                w[8 * q + 4] = t4;
+                w[8 * q + 5] = t5;
+                w[8 * q + 6] = t6;
+                w[8 * q + 7] = t7;
+            }
+            const __m256 c0 = _mm256_load_ps(c0s);
+            const __m256 c1 = _mm256_load_ps(c1s);
+            for (int c = 0; c < NC; ++c) {
+                const float* a = acts[c] + 32 * s;
+                __m256 lo = _mm256_setzero_ps(), hi = _mm256_setzero_ps();
+                for (int j = 0; j < 16; ++j) {
+                    lo = _mm256_fmadd_ps(w[j], _mm256_broadcast_ss(a + j), lo);
+                    hi = _mm256_fmadd_ps(w[16 + j], _mm256_broadcast_ss(a + 16 + j), hi);
+                }
+                __m256& lane = partial[c][s & 31];
+                lane         = _mm256_fmadd_ps(c0, lo, lane);
+                lane         = _mm256_fmadd_ps(c1, hi, lane);
+            }
+        }
+        for (int c = 0; c < NC; ++c) {
+            alignas(32) float lanes[32][8];
+            for (int l = 0; l < 32; ++l) { _mm256_store_ps(lanes[l], partial[c][l]); }
+            for (int i = 0; i < 8; ++i) {
+                float p[32];
+                for (int l = 0; l < 32; ++l) { p[l] = lanes[l][i]; }
+                out[static_cast<std::size_t>(r - r0 + i) * NC + c] = canon::reduce_lanes(p);
+            }
+        }
+    }
+}
+
 } // namespace
 
 void row_values_avx2(QType format, const std::uint8_t* matrix, std::size_t row_bytes, int k, int r0, int r1,
@@ -623,6 +726,22 @@ void row_values_avx2(QType format, const std::uint8_t* matrix, std::size_t row_b
     case QType::GGML_Q6_K: rows_any<QType::GGML_Q6_K>(ncols, matrix, row_bytes, k, r0, r1, acts, out); return;
     case QType::GGML_NVFP4: rows_nvfp4_any(ncols, matrix, row_bytes, k, r0, r1, acts, out); return;
     default: throw std::invalid_argument("offloaded_sparse_moe: not an expert block format");
+    }
+}
+
+void row_values_avx2_a16(const std::uint8_t* matrix, std::size_t row_bytes, int k, int r0, int r1,
+                         const float* const* acts, int ncols, float* out) {
+    if ((r1 - r0) % 8 != 0) { throw std::invalid_argument("offloaded_sparse_moe: the AVX2 A16 rows come in eights"); }
+    switch (ncols) {
+    case 1: rows_nvfp4_a16<1>(matrix, row_bytes, k, r0, r1, acts, out); return;
+    case 2: rows_nvfp4_a16<2>(matrix, row_bytes, k, r0, r1, acts, out); return;
+    case 3: rows_nvfp4_a16<3>(matrix, row_bytes, k, r0, r1, acts, out); return;
+    case 4: rows_nvfp4_a16<4>(matrix, row_bytes, k, r0, r1, acts, out); return;
+    case 5: rows_nvfp4_a16<5>(matrix, row_bytes, k, r0, r1, acts, out); return;
+    case 6: rows_nvfp4_a16<6>(matrix, row_bytes, k, r0, r1, acts, out); return;
+    case 7: rows_nvfp4_a16<7>(matrix, row_bytes, k, r0, r1, acts, out); return;
+    case 8: rows_nvfp4_a16<8>(matrix, row_bytes, k, r0, r1, acts, out); return;
+    default: throw std::invalid_argument("offloaded_sparse_moe: ncols must be in [1, 8]");
     }
 }
 
@@ -709,6 +828,10 @@ void row_values_avx2(QType, const std::uint8_t*, std::size_t, int, int, int, con
 }
 
 void row_values_avx2_q8_many(const std::uint8_t*, std::size_t, int, int, int, const A8Act*, int, float*) {
+    throw std::invalid_argument("offloaded_sparse_moe: AVX2 is not available on this target");
+}
+
+void row_values_avx2_a16(const std::uint8_t*, std::size_t, int, int, int, const float* const*, int, float*) {
     throw std::invalid_argument("offloaded_sparse_moe: AVX2 is not available on this target");
 }
 

@@ -184,7 +184,7 @@ void bench_gpu(int experts, int reps, int misses, bool precast, bool registers) 
             const std::vector<float> ones(static_cast<std::size_t>(experts) * 3, 1.0F / 512);
             factors.copy_from_host(ones.data(), ones.size() * 4);
         }
-        for (int t : {1, 2, 4, 8}) {
+        for (int t : {1, 2, 4, 8, 16}) {
             // Routing: every column selects every expert, weights irrelevant here.
             std::vector<float> logits(static_cast<std::size_t>(experts + 1) * t);
             for (std::size_t i = 0; i < logits.size(); ++i) { logits[i] = static_cast<float>(i % (experts + 1)); }
@@ -295,10 +295,22 @@ void bench_prefill(int reps) {
             const std::vector<float> ones(static_cast<std::size_t>(kE) * 3, 1.0F / 512);
             factors.copy_from_host(ones.data(), ones.size() * 4);
         }
-        for (int t : {1, 2, 4, 8, 16, 64, 256, 1024, 4096}) {
+        std::vector<int> widths = {1, 2, 4, 8, 16, 64, 256, 1024, 4096};
+        if (std::getenv("NINFER_BENCH_NARROW") != nullptr) { widths = {1, 2, 3, 4, 5, 6, 8, 12, 16}; }
+        // NINFER_BENCH_SHARE=s: s of the logits' spread is common to every column, so columns share experts as a
+        // decode call's do (0: independent top-8 sets).
+        const float share = std::getenv("NINFER_BENCH_SHARE") != nullptr ? std::strtof(std::getenv("NINFER_BENCH_SHARE"), nullptr) : 0.0F;
+        std::vector<float> common(kE + 1);
+        {
+            std::normal_distribution<float> n(0.0F, 2.0F);
+            for (auto& v : common) { v = n(rng); }
+        }
+        for (int t : widths) {
             std::vector<float> logits(static_cast<std::size_t>(kE + 1) * t);
             std::normal_distribution<float> n(0.0F, 2.0F);
-            for (auto& v : logits) { v = n(rng); }
+            for (std::size_t i = 0; i < logits.size(); ++i) {
+                logits[i] = (1.0F - share) * n(rng) + share * common[i % (kE + 1)];
+            }
             DeviceBuffer d_logits(logits.size() * 4), ids(static_cast<std::size_t>(kK) * t * 4), weights(ids.bytes),
                 gate(static_cast<std::size_t>(t) * 4), dispatch(ops::moe_dispatch_bytes(kE, kK * t));
             d_logits.copy_from_host(logits.data(), logits.size() * 4);
@@ -339,7 +351,10 @@ void bench_prefill(int reps) {
                 if (r >= 3) { us.push_back(ms * 1000.0); }
             }
             const double m = median(us);
-            std::printf("%-14s %5d %10.1f %10.3f %8.0f\n", name(format), t, m, m / t, t / m * 1e6);
+            int job_count = 0;
+            cuda_ok(cudaMemcpy(&job_count, view.job_count, sizeof(int), cudaMemcpyDeviceToHost), "job count");
+            std::printf("%-14s %5d %10.1f %10.3f %8.0f  %3d jobs %6.2f us/job\n", name(format), t, m, m / t, t / m * 1e6,
+                        job_count, m / std::max(1, job_count));
         }
     }
 }

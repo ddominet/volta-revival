@@ -15,6 +15,7 @@
 #include "artifact/views.h"
 #include "models/qwen3_5/vision_config.h"
 #include "models/qwen4_exp/memory_plan.h"
+#include "ninfer/ops/linear.h"
 
 #include <cuda_runtime.h>
 
@@ -562,6 +563,9 @@ LoadPlan plan_load(const artifact::Reader& reader, bool mtp, bool vision, bool h
 
 std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device, const StartupObserver* observer) {
     auto& p      = *plan.impl_;
+    // Q8_0 linears run with 16-bit activations only for a model with NVFP4 experts (set below); a model loaded
+    // later in the same process does not inherit it.
+    ops::set_ggml_q8_a16(false);
     auto backing = artifact::materialize(*p.materialization.source, std::move(p.materialization), device, observer);
     std::vector<BoundWeight> bound;
     bound.reserve(p.pending.size());
@@ -590,6 +594,8 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
                 }
                 bank.expert_scales = reinterpret_cast<const float*>(view.parts.front().parent->data);
             }
+            // NVFP4 experts: the model is served W4A16, so its Q8_0 linears keep 16-bit activations too.
+            if (bank.format == QType::GGML_REC_NVFP4_NVFP4) { ops::set_ggml_q8_a16(true); }
             if ((bank.format == QType::GGML_REC_NVFP4_NVFP4) != (bank.expert_scales != nullptr)) {
                 throw ArtifactError("text: NVFP4 expert banks need per-expert factors (moe/expert_scales), and only they "
                                     "take them");

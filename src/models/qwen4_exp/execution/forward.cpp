@@ -1412,6 +1412,9 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
     const auto& m        = *config_.moe;
     const std::int32_t T = x.ne[1], H = dim(config_.hidden_size), E = dim(m.experts), K = dim(m.top_k);
     const std::int32_t I = dim(m.shared_intermediate);
+    // NVFP4 experts run W4A16 and never read an A8 cast of x: no precast for them (moe_precast_input still
+    // serves the Q8_1 formats).
+    const bool precast = moe_precast_input_ && p.bank->format != QType::GGML_REC_NVFP4_NVFP4;
     // The selected sequences' LoRA on the shared expert's down projection (none in the drafter,
     // which calls shared_expert itself).
     std::optional<SharedLora> shared_lora_value;
@@ -1465,7 +1468,7 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
             // otherwise; the tap then copies the same ids. When staging is bypassed (full VRAM cache)
             // and precast is active on Qwen4 decode/verify, piggyback precast onto the idle SMs of
             // route_dispatch_256_kernel so precast_kernel takes 0 ms!
-            if (moe_precast_input_ && experts_.staging_slots == 0 &&
+            if (precast && experts_.staging_slots == 0 &&
                 H == ops::offloaded_moe::kQwen4A3bShape.hidden && T <= ops::kMoeRouteDispatchColumns &&
                 E <= 256 && K * T <= 128) {
                 const DeviceSpan q_span = work_->alloc_bytes(static_cast<std::size_t>(T) * H);
@@ -1493,8 +1496,9 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
                                 .staging_base  = experts_.staging_base,
                                 .staging_slots = experts_.staging_slots,
                                 .zero_copy_misses = experts_.zero_copy_misses};
-    source.precast_input   = moe_precast_input_;
-    source.gate_up_variant = gate_up_variant(moe_gate_up_registers_);
+    source.precast_input   = precast;
+    // The register gate/up kernel reads the precast planes; NVFP4 (A16) never takes it.
+    source.gate_up_variant = gate_up_variant(moe_gate_up_registers_ && precast);
     source.expert_scales   = p.bank->expert_scales;
     if (!experts_.host_slots.empty()) { ops::set_host_slots(source, experts_.host_slots.at(layer)); }
     // A verification call's misses (ForwardExperts::cpu) or a prefill call's CPU share (prefill_cpu)
@@ -1538,7 +1542,7 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
     Tensor outputs              = work_->alloc(DType::BF16, {H, K * T});
     const std::int32_t max_jobs = std::min(E, K * T);
     const ops::MoeA8Input a8_in = read != nullptr ? read->cast : fused_precast;
-    const bool ws_precast       = moe_precast_input_ && a8_in.codes == nullptr;
+    const bool ws_precast       = precast && a8_in.codes == nullptr;
     const DeviceSpan expert_ws = work_->alloc_bytes(experts_workspace_bytes(H, max_jobs, K * T, T, ws_precast));
     ops::moe_experts(x, dispatch, source, K, max_jobs, expert_ws.data, outputs, s, /*wait_for_cpu=*/!cpu, a8_in);
     if (stream != nullptr) { stream->after_experts(layer, s); }

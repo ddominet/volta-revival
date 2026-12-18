@@ -83,6 +83,11 @@ void run(const Tensor& x, const Weight& w, Tensor& out, bool residual, bool deco
     auto* ob          = static_cast<__nv_bfloat16*>(out.data);
     const std::int32_t t = x.ne[1];
     if constexpr (F == QType::GGML_Q8_0) {
+        // A16: below the tensor-core prefill width (or when that route does not take the call), no Q8_1 cast.
+        if (!decode_mma && ggml_q8_a16_enabled()) {
+            if (t >= 64 && ggml_tensor_core_linear(x, w, out, residual, workspace, stream)) { return; }
+            if (ggml_q8_a16_launch(codes, nullptr, xb, ob, nullptr, w.n, 0, w.k, t, residual, stream)) { return; }
+        }
         // sm_70: the tensor-core route at verify widths, with the decode GEMV's bits (ggml_q8_hmma.cuh).
         if (!(decode_mma && t <= kGgmlDecodeMaxTokens) &&
             ggml_q8_hmma_launch(codes, xb, ob, w.n, w.k, t, residual, stream)) {
@@ -218,6 +223,12 @@ void ggml_pair_dispatch(const Tensor& x, const Weight& first, const Weight& seco
     const std::int32_t t = x.ne[1];
     if (first.k != second.k || !ggml_pair_registered(first.qtype, second.qtype, first.n, second.n, first.k)) {
         throw std::invalid_argument("linear_pair: unsupported GGML format pair or shape");
+    }
+    if (first.qtype == QType::GGML_Q8_0 && second.qtype == QType::GGML_Q8_0 && ggml_q8_a16_enabled() &&
+        ggml_q8_a16_launch(static_cast<const std::uint8_t*>(first.qdata), static_cast<const std::uint8_t*>(second.qdata),
+                           static_cast<const __nv_bfloat16*>(x.data), static_cast<__nv_bfloat16*>(first_out.data),
+                           static_cast<__nv_bfloat16*>(second_out.data), first.n, second.n, first.k, t, false, stream)) {
+        return; // A16 (ggml_q8_a16_launch)
     }
     if (first.qtype == QType::GGML_Q8_0 && second.qtype == QType::GGML_Q8_0 &&
         ggml_q8_hmma_pair_launch(static_cast<const std::uint8_t*>(first.qdata),

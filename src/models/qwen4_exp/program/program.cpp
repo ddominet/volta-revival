@@ -802,6 +802,12 @@ Layout plan_layout(const ProgramOptions& o, const TextConfig& c, std::uint32_t p
     if (o.max_context == 0 || o.prefill_chunk == 0) {
         throw std::invalid_argument(M + ": max_context and prefill_chunk must be nonzero");
     }
+    if (o.kv_pool_tokens != 0 && (o.kv_pool_tokens < o.max_context ||
+                                  o.kv_pool_tokens > static_cast<std::uint64_t>(o.max_context) * o.max_concurrency)) {
+        throw std::invalid_argument(M + ": --kv-pool-tokens " + std::to_string(o.kv_pool_tokens) +
+                                    " must be at least --max-context (one session's whole context) and at most "
+                                    "--max-context times the sessions");
+    }
     if (o.max_context > c.max_position_embeddings) {
         throw std::invalid_argument(M + ": max_context " + std::to_string(o.max_context) +
                                     " exceeds the model's " + std::to_string(c.max_position_embeddings) +
@@ -891,6 +897,11 @@ Layout plan_layout(const ProgramOptions& o, const TextConfig& c, std::uint32_t p
     // Every lane may hold a full context: the pool's address range covers them all. What is backed
     // at startup is the pool's base (32,768 tokens by default), whatever the lane count.
     d.pool_pages   = d.pages * d.lanes;
+    // --kv-pool-tokens: a smaller pool the lanes share (a binding that finds too few free pages waits for another
+    // lane to release its own).
+    if (o.kv_pool_tokens != 0) {
+        d.pool_pages = std::min(d.pool_pages, std::max(d.pages, (o.kv_pool_tokens + kPagedKVPageSize - 1) / kPagedKVPageSize));
+    }
     const std::uint32_t base_tokens = o.kv_base_tokens != 0 ? o.kv_base_tokens : kKvBaseTokens;
     d.base_pages = std::min(d.pool_pages, std::max(1U, base_tokens / kPagedKVPageSize));
     // Partial RAM residency backs the whole pool at startup: a growth would take frames whose
@@ -1524,9 +1535,25 @@ public:
                 const char* v = std::getenv("NINFER_FULL_CACHE_CPU_VERIFY");
                 return v != nullptr && std::strcmp(v, "1") == 0;
             }();
-            const bool enable_cpu_verify = p.verify_jobs > 0 && (!full_cache_startup || force_cpu_verify);
+            // NVFP4 experts: a verification call (two or more columns) computes its experts on the FP16 tensor cores,
+            // and a CPU-served one would have the CPU route's FP32 bits instead, so the output would follow what is
+            // in VRAM. Their misses stay on the GPU (staged like a plain call's), one arithmetic for every expert;
+            // NINFER_NVFP4_CPU_VERIFY=1 hands them to the CPU all the same.
+            bool nvfp4_experts = false;
+            for (const auto& bank : parameters_.model.expert_banks()) {
+                nvfp4_experts = nvfp4_experts || bank.format == QType::GGML_REC_NVFP4_NVFP4;
+            }
+            const bool nvfp4_cpu_verify = [] {
+                const char* v = std::getenv("NINFER_NVFP4_CPU_VERIFY");
+                return v != nullptr && std::strcmp(v, "1") == 0;
+            }();
+            const bool nvfp4_on_gpu = nvfp4_experts && !nvfp4_cpu_verify;
+            const bool enable_cpu_verify =
+                p.verify_jobs > 0 && (!full_cache_startup || force_cpu_verify) && !nvfp4_on_gpu;
             if (full_cache_startup && p.verify_jobs > 0 && !force_cpu_verify) {
                 diagnostic("verification misses: bypassed on full VRAM expert cache (avoids dead cpu_plan/cpu_wait launches; set NINFER_FULL_CACHE_CPU_VERIFY=1 to force)");
+            } else if (nvfp4_on_gpu && p.verify_jobs > 0) {
+                diagnostic("verification misses: kept on the GPU for NVFP4 experts (the tensor cores' arithmetic for every expert, whatever is in VRAM; set NINFER_NVFP4_CPU_VERIFY=1 to hand them to the CPU)");
             }
             for (std::uint32_t l = 0; l < c_.num_hidden_layers; ++l) {
                 ops::MoeCpuChannel channel = cpu_misses_->channel(static_cast<int>(l));

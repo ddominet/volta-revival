@@ -234,7 +234,7 @@ std::string serve_usage_text(const char* argv0) {
            argv0 +
            " <model.ninfer> [--config FILE] [--host H] [--port N] [--api-key KEY] "
            "[--allowed-host NAME]... "
-           "[--model-id ID] [--max-context N] [--kv-capacity N|auto] [--fit-context MIN] "
+           "[--model-id ID] [--max-context N] [--kv-capacity N|auto] [--kv-pool-tokens N] [--fit-context MIN] "
            "[--max-concurrency N] "
            "[--max-pending-requests N] [--pending-timeout-ms N] "
            "[--prefill-chunk N] [--prefill-stall-budget-ms N] [--yield-long-prefill-ms N] "
@@ -321,6 +321,10 @@ std::string serve_usage_text(const char* argv0) {
            "device memory per image\n"
            "       --vision-max-merged bounds the merged tokens of one media item (default 16384); "
            "larger media is downscaled\n"
+           "       --kv-pool-tokens N (Qwen3.8-Flash-Next and Qwen4-35B-A3B) is the attention cache the sessions "
+           "share, in tokens (default: --max-context for every session at once): with a smaller pool each session "
+           "can still reach --max-context while the sessions together stay within N; a request that does not fit "
+           "beside the others waits\n"
            "       --kv-capacity auto leaves " +
            std::to_string(kDefaultKvCapacityHeadroomBytes / (1024ULL * 1024ULL)) +
            " MiB of sizing headroom\n"
@@ -1298,6 +1302,9 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
         } else if (arg == "--vram-headroom-mib") {
             options.flash_next.vram_headroom_bytes =
                 parse_mib_bytes(require_value("--vram-headroom-mib"), "vram-headroom-mib");
+        } else if (arg == "--kv-pool-tokens") {
+            options.flash_next.kv_pool_tokens =
+                static_cast<std::uint32_t>(parse_nonnegative_int(require_value("--kv-pool-tokens"), "kv-pool-tokens"));
         } else if (arg == "--ram-headroom-mib") {
             options.flash_next.ram_headroom_bytes =
                 parse_mib_bytes(require_value("--ram-headroom-mib"), "ram-headroom-mib");

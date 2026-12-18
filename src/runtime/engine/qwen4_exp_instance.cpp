@@ -449,6 +449,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     program_options.vram_headroom   = next.vram_headroom_bytes;
     program_options.expert_cache_bytes = next.expert_cache_bytes;
     program_options.kv_base_tokens  = next.kv_base_tokens;
+    program_options.kv_pool_tokens  = next.kv_pool_tokens;
     program_options.mtp_draft_tokens = mtp ? options.speculative.draft_tokens : 0;
     program_options.ngram_draft_tokens = mtp ? options.speculative.ngram_draft_tokens : 0;
     program_options.ngram_min_match    = options.speculative.ngram_min_match;

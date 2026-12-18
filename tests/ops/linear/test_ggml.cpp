@@ -317,7 +317,10 @@ int run_problem(QType format, std::int32_t n, std::int32_t k, bool add) {
     // (same criterion), and both routes' relative L2 against it is reported. Weights above
     // kSm70TensorCoreMaxWeight keep the A8 route at every width, and its oracle.
     const bool tensor_cores = ops::detail::sm70_tensor_cores_enabled();
-    const auto exact = tensor_cores ? oracle_bf16(w, x_bits, n, k, kMaxTokens, add ? &residual : nullptr)
+    // NINFER_GGML_Q8_A16=1: Q8_0 runs A16 (no Q8_1 cast) at every width: held to the oracle over the BF16
+    // activations (same criterion).
+    const bool a16 = format == QType::GGML_Q8_0 && ops::detail::ggml_q8_a16_enabled();
+    const auto exact = tensor_cores || a16 ? oracle_bf16(w, x_bits, n, k, kMaxTokens, add ? &residual : nullptr)
                                     : std::vector<double>{};
 
     DeviceBuffer d_w(blocks.size());
@@ -376,6 +379,16 @@ int run_problem(QType format, std::int32_t n, std::int32_t k, bool add) {
         }
         std::vector<double> got(got_bits.size());
         for (std::size_t i = 0; i < got.size(); ++i) got[i] = bf16_to_f32(got_bits[i]);
+        if (a16) {
+            const std::span<const double> ref(exact.data(), got.size());
+            failures += test::verify_reduction(label + " T=" + std::to_string(t) + " (A16)", got, ref,
+                                               kGgmlQ81Criterion);
+            std::printf("%s T=%d: relative L2 against FP64 over the BF16 activations: A16 %.3e, "
+                        "the A8 route's oracle (its Q8_1 cast alone) %.3e\n",
+                        label.c_str(), static_cast<int>(t), relative_l2(got, ref),
+                        relative_l2(std::span<const double>(expected.data(), got.size()), ref));
+            continue;
+        }
         if (tensor_cores && ops::detail::sm70_tensor_core_admits(n, k, t)) {
             const std::span<const double> ref(exact.data(), got.size());
             failures += test::verify_reduction(label + " T=" + std::to_string(t) + " (tensor cores)", got, ref,
@@ -491,8 +504,10 @@ int run_pair(QType first, QType second, std::int32_t n1, std::int32_t n2, std::i
     constexpr std::int32_t kPairTokens = 8;
     const auto x_bits = make_activation(k, kPairTokens, seed ^ 0x5bd1e995U);
     const Q81 xq      = cast_q81(x_bits, k, kPairTokens);
-    const auto want1  = oracle(w1, xq, n1, k, kPairTokens, nullptr);
-    const auto want2  = oracle(w2, xq, n2, k, kPairTokens, nullptr);
+    // NINFER_GGML_Q8_A16=1: a Q8_0 pair runs A16, held to the oracle over the BF16 activations.
+    const bool a16 = first == QType::GGML_Q8_0 && second == QType::GGML_Q8_0 && ops::detail::ggml_q8_a16_enabled();
+    const auto want1  = a16 ? oracle_bf16(w1, x_bits, n1, k, kPairTokens, nullptr) : oracle(w1, xq, n1, k, kPairTokens, nullptr);
+    const auto want2  = a16 ? oracle_bf16(w2, x_bits, n2, k, kPairTokens, nullptr) : oracle(w2, xq, n2, k, kPairTokens, nullptr);
 
     DeviceBuffer d_w1(blocks1.size()), d_w2(blocks2.size());
     d_w1.copy_from_host(blocks1.data(), blocks1.size());
@@ -837,6 +852,74 @@ QType parse_format(std::string_view name) {
 
 } // namespace
 
+// A16 FP32 heads at row counts that are not a multiple of 16 (the Qwen4 LM head: 248,077 rows): the A16 route
+// takes every width with no fallback, and is held to the oracle over the BF16 activations at a relative L2 of
+// 2.5e-3 (the Q8_1 cast alone costs about 3.7e-3 on these activations, so an A8 route fails it).
+int a16_head(std::int32_t n, std::int32_t k) {
+    // The A16 route is an sm_70 route (and NINFER_GGML_Q8_A16=0 turns it off): nothing to check elsewhere.
+    {
+        const bool before = ops::detail::ggml_q8_a16_enabled();
+        ops::detail::set_ggml_q8_a16(true);
+        const bool available = ops::detail::ggml_q8_a16_enabled();
+        ops::detail::set_ggml_q8_a16(before);
+        if (!available) {
+            std::printf("SKIP A16 FP32 head Q8_0 [%d,%d]: no A16 route in this build or run\n", static_cast<int>(n),
+                        static_cast<int>(k));
+            return 0;
+        }
+    }
+    const std::uint32_t seed = static_cast<std::uint32_t>(n * 31 + k);
+    const auto blocks        = make_blocks(QType::GGML_Q8_0, n, k, seed);
+    std::vector<float> w(static_cast<std::size_t>(n) * k);
+    test::ggml::decode_blocks(QType::GGML_Q8_0, std::as_bytes(std::span(blocks)), w);
+    constexpr std::int32_t kColumns = 17;
+    const auto x_bits = make_activation(k, kColumns, seed ^ 0x9e3779b9U);
+    const auto exact  = oracle_bf16(w, x_bits, n, k, kColumns, nullptr);
+    const auto a8     = oracle(w, cast_q81(x_bits, k, kColumns), n, k, kColumns, nullptr);
+    std::uint8_t* dw = nullptr;
+    __nv_bfloat16* dx = nullptr;
+    float* dout = nullptr;
+    cudaMalloc(&dw, blocks.size());
+    cudaMalloc(&dx, x_bits.size() * 2);
+    cudaMalloc(&dout, sizeof(float) * static_cast<std::size_t>(n) * kColumns);
+    cudaMemcpy(dw, blocks.data(), blocks.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dx, x_bits.data(), x_bits.size() * 2, cudaMemcpyHostToDevice);
+    const bool was = ops::detail::ggml_q8_a16_enabled();
+    ops::detail::set_ggml_q8_a16(true);
+    const std::uint64_t fallbacks = ops::detail::ggml_q8_a16_fallbacks();
+    const std::string label = "A16 FP32 head Q8_0 [" + std::to_string(n) + "," + std::to_string(k) + "]";
+    int failures = 0;
+    for (const std::int32_t t : {1, 2, 7, 8, 9, 16, 17}) {
+        if (!ops::detail::ggml_q8_a16_fp32_launch(dw, dx, dout, n, k, t, nullptr)) {
+            std::cerr << label << " T=" << t << ": the A16 route refused the call\n";
+            ++failures;
+            continue;
+        }
+        if (cudaDeviceSynchronize() != cudaSuccess) { throw std::runtime_error(label + " failed"); }
+        std::vector<float> host(static_cast<std::size_t>(n) * t);
+        cudaMemcpy(host.data(), dout, host.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        const std::vector<double> got(host.begin(), host.end());
+        const std::span<const double> ref(exact.data(), got.size());
+        const double err = relative_l2(got, ref);
+        const double a8_err = relative_l2(std::span<const double>(a8.data(), got.size()), ref);
+        std::printf("%s T=%d: relative L2 against FP64 over the BF16 activations: A16 %.3e (the Q8_1 cast alone %.3e)\n",
+                    label.c_str(), static_cast<int>(t), err, a8_err);
+        if (!(err <= 2.5e-3)) {
+            std::cerr << label << " T=" << t << ": relative L2 " << err << " above 2.5e-3\n";
+            ++failures;
+        }
+    }
+    if (ops::detail::ggml_q8_a16_fallbacks() != fallbacks) {
+        std::cerr << label << ": an A16 call fell back\n";
+        ++failures;
+    }
+    ops::detail::set_ggml_q8_a16(was);
+    cudaFree(dw);
+    cudaFree(dx);
+    cudaFree(dout);
+    return failures;
+}
+
 int main(int argc, char** argv) {
     if (ninfer::test::cuda_unavailable()) {
         std::cout << "SKIP: no usable CUDA device\n";
@@ -890,6 +973,9 @@ int main(int argc, char** argv) {
             }
             for (const std::int32_t kk : {640, 1280, 2304, 2560, 4096, 5120, 6144, 8192}) failures += cast_exact(kk, 300);
             failures += cast_probe();
+            for (const std::int32_t rows : {1013, 4109}) {
+                for (const std::int32_t kk : {512, 2048, 4096}) failures += a16_head(rows, kk);
+            }
         }
         for (const auto& shape : ops::detail::kGgmlLinearShapes) {
             if (have_format && shape.format != format) continue;

@@ -447,6 +447,93 @@ void down_rows(CpuIsa isa, const RecordGeometry& geometry, const std::uint8_t* r
     }
 }
 
+void widen_bf16(const std::uint16_t* x, int k, float* out) {
+    for (int i = 0; i < k; ++i) { out[i] = canon::f32_from_bits(static_cast<std::uint32_t>(x[i]) << 16); }
+}
+
+namespace {
+
+void row_values_a16_scalar(QType format, const std::uint8_t* matrix, std::size_t row_bytes, int k, int r0, int r1,
+                           const float* const* acts, int ncols, float* out) {
+    const int subs = k / canon::kA8Values;
+    for (int r = r0; r < r1; ++r) {
+        const std::uint8_t* row = matrix + static_cast<std::size_t>(r) * row_bytes;
+        float partial[kMaxColumns][canon::kLanes];
+        for (int c = 0; c < ncols; ++c) {
+            for (float& p : partial[c]) { p = 0.0F; }
+        }
+        for (int s = 0; s < subs; ++s) {
+            const ExpertSub sub = decode_sub(format, row, s);
+            float w[32];
+            for (int j = 0; j < 32; ++j) { w[j] = static_cast<float>(sub.w[j]); }
+            for (int c = 0; c < ncols; ++c) {
+                const float* a = acts[c] + canon::kA8Values * s;
+                float lo = 0.0F, hi = 0.0F;
+                for (int j = 0; j < 16; ++j) {
+                    lo = canon::fma_rn(w[j], a[j], lo);
+                    hi = canon::fma_rn(w[16 + j], a[16 + j], hi);
+                }
+                float& lane = partial[c][s % canon::kLanes];
+                lane        = canon::fma_rn(sub.c, lo, lane);
+                lane        = canon::fma_rn(sub.c1, hi, lane);
+            }
+        }
+        for (int c = 0; c < ncols; ++c) {
+            out[static_cast<std::size_t>(r - r0) * ncols + c] = canon::reduce_lanes(partial[c]);
+        }
+    }
+}
+
+} // namespace
+
+void row_values_a16(CpuIsa isa, QType format, const std::uint8_t* matrix, std::size_t row_bytes, int k, int r0, int r1,
+                    const float* const* acts, int ncols, float* out) {
+    if (ncols < 1 || ncols > kMaxColumns) { throw std::invalid_argument("offloaded_sparse_moe: ncols must be in [1, 8]"); }
+    if (isa == CpuIsa::kAvx2 && format == QType::GGML_NVFP4) {
+        const int eights = (r1 - r0) / 8 * 8;
+        if (eights > 0) { row_values_avx2_a16(matrix, row_bytes, k, r0, r0 + eights, acts, ncols, out); }
+        if (r0 + eights < r1) {
+            row_values_a16_scalar(format, matrix, row_bytes, k, r0 + eights, r1, acts, ncols,
+                                  out + static_cast<std::size_t>(eights) * ncols);
+        }
+        return;
+    }
+    row_values_a16_scalar(format, matrix, row_bytes, k, r0, r1, acts, ncols, out);
+}
+
+void gate_up_unit_a16(CpuIsa isa, const RecordGeometry& geometry, const std::uint8_t* record, const float* const* x,
+                      int ncols, int u, float* const* h, const float* factors) {
+    float gate[kUnitRows * kMaxColumns];
+    float up[kUnitRows * kMaxColumns];
+    const int r0 = kUnitRows * u, r1 = r0 + kUnitRows;
+    row_values_a16(isa, geometry.gate_up, record, geometry.gate_up_row_bytes, geometry.hidden, r0, r1, x, ncols, gate);
+    row_values_a16(isa, geometry.gate_up, record + geometry.up_offset, geometry.gate_up_row_bytes, geometry.hidden, r0, r1, x,
+                   ncols, up);
+    for (int i = 0; i < kUnitRows * ncols; ++i) {
+        gate[i] = canon::mul_rn(gate[i], factors[0]);
+        up[i]   = canon::mul_rn(up[i], factors[1]);
+    }
+    for (int c = 0; c < ncols; ++c) {
+        for (int i = 0; i < kUnitRows; ++i) { h[c][r0 + i] = canon::swiglu_f32(gate[i * ncols + c], up[i * ncols + c]); }
+    }
+}
+
+void down_rows_a16(CpuIsa isa, const RecordGeometry& geometry, const std::uint8_t* record, const float* const* h,
+                   int ncols, int r0, int r1, std::uint16_t* const* y, const float* factors) {
+    constexpr int kChunk = 16;
+    float values[kChunk * kMaxColumns];
+    for (int r = r0; r < r1; r += kChunk) {
+        const int e = r + kChunk < r1 ? r + kChunk : r1;
+        row_values_a16(isa, geometry.down, record + geometry.down_offset, geometry.down_row_bytes, geometry.intermediate, r,
+                       e, h, ncols, values);
+        for (int i = r; i < e; ++i) {
+            for (int c = 0; c < ncols; ++c) {
+                y[c][i] = canon::f32_to_bf16_rn(canon::mul_rn(values[static_cast<std::size_t>(i - r) * ncols + c], factors[2]));
+            }
+        }
+    }
+}
+
 void gate_up_unit_q8_many(const RecordGeometry& geometry, const std::uint8_t* record, const A8Act* x, int ncols, int u,
                           std::int8_t* const* hq, float* const* hd) {
     float gate[kUnitRows * kMaxCpuSplitColumns];
@@ -567,6 +654,21 @@ void expert_forward_cpu(CpuIsa isa, QType format, MoeShape shape, const std::uin
                                     "take them");
     }
     const int hidden = geometry.hidden, intermediate = geometry.intermediate;
+    if (detail::is_a16_format(geometry.gate_up)) {
+        std::vector<float> xf(static_cast<std::size_t>(ncols) * hidden), hf(static_cast<std::size_t>(ncols) * intermediate);
+        const float* xp[kMaxColumns];
+        float* hp[kMaxColumns];
+        for (int c = 0; c < ncols; ++c) {
+            detail::widen_bf16(x[c], hidden, xf.data() + static_cast<std::size_t>(c) * hidden);
+            xp[c] = xf.data() + static_cast<std::size_t>(c) * hidden;
+            hp[c] = hf.data() + static_cast<std::size_t>(c) * intermediate;
+        }
+        for (int u = 0; u < intermediate / detail::kUnitRows; ++u) {
+            detail::gate_up_unit_a16(isa, geometry, record, xp, ncols, u, hp, factors);
+        }
+        detail::down_rows_a16(isa, geometry, record, hp, ncols, 0, hidden, y, factors);
+        return;
+    }
     const int x_groups = hidden / canon::kA8Values, h_groups = intermediate / canon::kA8Values;
     std::vector<std::int8_t> xq(static_cast<std::size_t>(ncols) * hidden);
     std::vector<float> xd(static_cast<std::size_t>(ncols) * x_groups);

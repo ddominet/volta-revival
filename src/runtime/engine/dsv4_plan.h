@@ -113,6 +113,7 @@ inline Dsv4Plan plan_dsv4_options(const EngineOptions& options) {
              next.mtp_width_cost != unset.mtp_width_cost || next.mtp_draft_vocab != unset.mtp_draft_vocab,
          "the --mtp-* options");
     note(next.kv_base_tokens != unset.kv_base_tokens, "--kv-base-tokens");
+    note(next.kv_pool_tokens != unset.kv_pool_tokens, "--kv-pool-tokens");
     note(next.ngram_prefetch || next.ngram_ram_bytes != 0 || next.ngram_flag_wait, "the --ngram-* options");
     note(next.shared_expert_stream, "--shared-expert-stream");
     note(next.hot_embedding_rows != 0, "--hot-embedding-rows");

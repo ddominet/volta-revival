@@ -1,0 +1,4 @@
+{"phase": "beside", "case": "alone", "index": 0, "completion": 199, "first_token_s": 0.11, "decode_tps": 101.4, "wall_s": 2.11}
+{"phase": "beside", "case": "beside", "index": 0, "completion": 199, "first_token_s": 2.5, "decode_tps": 46.1, "wall_s": 7.94}
+{"phase": "beside", "case": "beside", "index": 1, "completion": 182, "first_token_s": 2.62, "decode_tps": 47.0, "wall_s": 8.98}
+{"phase": "beside", "case": "beside", "index": 2, "completion": 200, "first_token_s": 2.72, "decode_tps": 49.0, "wall_s": 9.39}

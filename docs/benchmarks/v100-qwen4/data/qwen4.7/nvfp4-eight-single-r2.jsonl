@@ -1,0 +1,19 @@
+{"phase": "decode", "case": "math", "trial": 0, "prompt_n": 67, "completion": 512, "decode_tps": 213.8}
+{"phase": "decode", "case": "math", "trial": 1, "prompt_n": 67, "completion": 512, "decode_tps": 228.9}
+{"phase": "decode", "case": "math", "trial": 2, "prompt_n": 67, "completion": 512, "decode_tps": 228.9}
+{"phase": "decode", "case": "math", "trial": 3, "prompt_n": 67, "completion": 512, "decode_tps": 228.7}
+{"phase": "decode", "case": "edit", "trial": 0, "prompt_n": 1110, "completion": 1058, "decode_tps": 369.3, "edit_exact": true}
+{"phase": "decode", "case": "edit", "trial": 1, "prompt_n": 7, "completion": 1058, "decode_tps": 369.5, "edit_exact": true}
+{"phase": "decode", "case": "edit", "trial": 2, "prompt_n": 7, "completion": 1058, "decode_tps": 369.5, "edit_exact": true}
+{"phase": "decode", "case": "edit", "trial": 3, "prompt_n": 7, "completion": 1058, "decode_tps": 369.6, "edit_exact": true}
+{"phase": "decode", "case": "code", "trial": 0, "prompt_n": 57, "completion": 512, "decode_tps": 208.6}
+{"phase": "decode", "case": "code", "trial": 1, "prompt_n": 57, "completion": 512, "decode_tps": 210.0}
+{"phase": "decode", "case": "code", "trial": 2, "prompt_n": 57, "completion": 512, "decode_tps": 210.0}
+{"phase": "decode", "case": "code", "trial": 3, "prompt_n": 57, "completion": 512, "decode_tps": 209.8}
+{"phase": "decode", "case": "story", "trial": 0, "prompt_n": 58, "completion": 512, "decode_tps": 132.9}
+{"phase": "decode", "case": "story", "trial": 1, "prompt_n": 58, "completion": 512, "decode_tps": 133.9}
+{"phase": "decode", "case": "story", "trial": 2, "prompt_n": 58, "completion": 512, "decode_tps": 133.9}
+{"phase": "decode", "case": "story", "trial": 3, "prompt_n": 58, "completion": 512, "decode_tps": 134.0}
+{"phase": "cold", "length": "30k", "wall_s": 5.866, "prompt_n": 29503, "cache_n": 0, "ttft_s": 4.614, "prefill_tps": 6394.8, "decode_tps": 208.4, "completion": 256, "tag": true, "vram_mib": 23318, "power_w": 54.95, "temp_c": 50}
+{"phase": "warm-first", "length": "30k", "wall_s": 5.242, "prompt_n": 29503, "cache_n": 0, "ttft_s": 4.028, "prefill_tps": 7324.0, "decode_tps": 213.8, "completion": 256, "tag": true}
+{"phase": "warm-turn", "length": "30k", "wall_s": 1.953, "prompt_n": 3686, "cache_n": 29758, "ttft_s": 0.857, "prefill_tps": 4301.5, "decode_tps": 162.0, "completion": 175}

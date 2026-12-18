@@ -94,6 +94,10 @@ inline constexpr bool kQ8HmmaSeparateRed = kQ8HmmaFp16Act<K, TP> && (TP == 8);
 template <int K, int TP>
 inline constexpr int kQ8HmmaChunkBlocks = (K == 2048 && TP == 8) ? 64 : 32;
 
+// A16 (W8A16): instead of the Q8_1 cast, each 32-value group of x is scaled by the power of two d = 2^(e - 14), e the
+// exponent of its absmax (so |x| / d < 2^15), and stored as binary16: exact for every BF16 value down to 2^-31 of the
+// group's absmax (BF16's 8-bit significand fits binary16's 11). d takes the Q8_1 scale's place, so the rest of the
+// kernel is unchanged: the MMA sums codes times these values in FP32, and acc = fma(sum, d_w * d, acc).
 template <int K, int TP>
 constexpr std::size_t q8_hmma_shared_bytes() {
     using G                     = Q8HmmaGeometry<K>;
@@ -109,7 +113,7 @@ constexpr std::size_t q8_hmma_shared_bytes() {
 // single matrix). x is BF16 [K, t] (column c at x + c K); out1/out2 OutType [n, t]. 1 <= t <= TP.
 // Supports arbitrary row counts (tail rows zero-loaded and masked on store, for non-multiple-of-16
 // vocabulary heads like Qwen4's 248,077-row LM head).
-template <int K, int TP, bool Residual, class OutType = __nv_bfloat16>
+template <int K, int TP, bool Residual, class OutType = __nv_bfloat16, bool A16 = false>
 __global__ void __launch_bounds__(kQ8HmmaThreads, 1)
     ggml_q8_hmma_kernel(const std::uint8_t* __restrict__ w1, const std::uint8_t* __restrict__ w2,
                         const __nv_bfloat16* __restrict__ x, OutType* __restrict__ out1,
@@ -125,6 +129,7 @@ __global__ void __launch_bounds__(kQ8HmmaThreads, 1)
     constexpr int kXHStride      = 2 * K + 16; // bytes per FP16 column (bank-conflict-free)
     constexpr int kXBufBytes     = TP * (kFp16Act ? kXHStride : G::kXStride);
     static_assert(G::kSubs % kCB == 0);
+    static_assert(!A16 || kFp16Act, "the A16 cast stores binary16 activations");
 
     extern __shared__ __align__(16) unsigned char smem[];
     auto* xq  = reinterpret_cast<std::int8_t*>(smem);
@@ -155,6 +160,33 @@ __global__ void __launch_bounds__(kQ8HmmaThreads, 1)
             for (int i = 0; i < 4; ++i) {
                 value[2 * i]     = __uint_as_float(bits[i] << 16);
                 value[2 * i + 1] = __uint_as_float(bits[i] & 0xFFFF0000U);
+            }
+            if constexpr (A16) {
+                float amax = 0.0F;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) { amax = fmaxf(amax, fabsf(value[i])); }
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, 1));
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, 2));
+                const int e = static_cast<int>((__float_as_uint(amax) >> 23) & 0xFFU) - 127;
+                // d = 2^(e - 14) and its inverse, both normal floats for every e of a BF16 value above 2^-112.
+                const bool zero = amax == 0.0F || e < -112;
+                const float d   = zero ? 0.0F : __uint_as_float(static_cast<std::uint32_t>(e - 14 + 127) << 23);
+                const float inv = zero ? 0.0F : __uint_as_float(static_cast<std::uint32_t>(14 - e + 127) << 23);
+                if (g < TP * G::kSubs) {
+                    uint4 h4 = make_uint4(0, 0, 0, 0);
+                    if (real) {
+                        unsigned packed[4];
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const __half2 h = __floats2half2_rn(value[2 * i] * inv, value[2 * i + 1] * inv);
+                            packed[i]       = *reinterpret_cast<const unsigned*>(&h);
+                        }
+                        h4 = make_uint4(packed[0], packed[1], packed[2], packed[3]);
+                    }
+                    *reinterpret_cast<uint4*>(xh + t * kXHStride + (part < 2 ? 0 : K) + 32 * gi + 16 * (part & 1)) = h4;
+                    if (part == 0) { xd[g] = real ? d : 0.0F; }
+                }
+                continue;
             }
             int words[8 / kCastLanes];
             const float d = quantize_q8_1_part<kCastLanes>(value, words);
@@ -387,12 +419,12 @@ __global__ void __launch_bounds__(kQ8HmmaThreads, 1)
 #undef NINFER_Q8_HMMA_LOAD_CHUNK
 }
 
-template <int K, int TP, bool Residual, class OutType = __nv_bfloat16>
+template <int K, int TP, bool Residual, class OutType = __nv_bfloat16, bool A16 = false>
 void launch_q8_hmma_instance(const std::uint8_t* w1, const std::uint8_t* w2, const __nv_bfloat16* x,
                              OutType* out1, OutType* out2, int n1, int n2, int t, cudaStream_t stream) {
     constexpr std::size_t kShared = q8_hmma_shared_bytes<K, TP>();
     const int resident            = cuda_device_value_once([] {
-        auto kernel = ggml_q8_hmma_kernel<K, TP, Residual, OutType>;
+        auto kernel = ggml_q8_hmma_kernel<K, TP, Residual, OutType, A16>;
         mmvq_check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kShared)),
                    "q8 hmma shared memory opt-in");
         int device = 0;
@@ -407,7 +439,7 @@ void launch_q8_hmma_instance(const std::uint8_t* w1, const std::uint8_t* w2, con
     const int tiles = (n1 + kQ8HmmaTileRows - 1) / kQ8HmmaTileRows +
                       (n2 > 0 ? (n2 + kQ8HmmaTileRows - 1) / kQ8HmmaTileRows : 0);
     const int grid  = tiles < resident ? tiles : resident;
-    ggml_q8_hmma_kernel<K, TP, Residual, OutType>
+    ggml_q8_hmma_kernel<K, TP, Residual, OutType, A16>
         <<<grid, kQ8HmmaThreads, kShared, stream>>>(w1, w2, x, out1, out2, n1, n2, t);
     mmvq_check(cudaGetLastError(), "q8 hmma launch");
 }

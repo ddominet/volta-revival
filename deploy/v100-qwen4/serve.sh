@@ -3,11 +3,17 @@
 # validated profile. Every flag and switch below is the set the published benchmarks were measured with
 # (BENCHMARKS.md); change them only to measure something else.
 #
-#   PROFILE         sessions x context per session      n-gram copy drafts
-#   two-sessions    2 x 524,288 tokens (default)        yes, while a request decodes alone
-#   one-session     1 x 524,288 tokens                  yes
-#   four-sessions   4 x 262,144 tokens                  no (not validated with them)
-#   eight-sessions  8 x  65,536 tokens                  no (not validated with them)
+#   PROFILE         UD-Q6_K_XL                 NVFP4                                     n-gram copy drafts
+#   two-sessions    2 x 524,288 tokens         2 x 1,048,576, 1,310,720 between them     yes, while a request decodes alone
+#   one-session     1 x 524,288                1 x 1,048,576                             yes
+#   four-sessions   4 x 262,144                4 x 524,288, 1,310,720 between them       no (not validated with them)
+#   eight-sessions  8 x  65,536                8 x 131,072                               no (not validated with them)
+#
+# The context is what one session may hold. The NVFP4 experts take 16.9 GiB of the card where UD-Q6_K_XL's take
+# 24.6, so an NVFP4 server has about 9.8 GB for the attention cache before it borrows from the expert cache, and
+# its profiles allow longer contexts. "Between them" is the attention cache the sessions share
+# (--kv-pool-tokens): each session can reach its full context while the sessions together stay within the pool,
+# and a request that does not fit beside the others waits for one of them to finish.
 #
 # Required:
 #   NINFER_MODEL          the converted model (qwen4_35b_a3b_nvfp4.ninfer or qwen4_35b_a3b_ud_q6_k_xl.ninfer,
@@ -23,7 +29,12 @@
 #                         without it conversation checkpoints stay in RAM only (4 GiB)
 #   NINFER_CPU_WORKERS    CPU threads that compute experts missing from VRAM (default 16, as measured)
 #   NINFER_VISION=1       accept images and video; NINFER_MODEL must be the file with the vision tower
-#                         (qwen4_35b_a3b_ud_q6_k_xl_vision.ninfer, see LLM_SETUP.md). Measured with two-sessions
+#                         (the _vision.ninfer file, see LLM_SETUP.md). Measured with two-sessions
+#   NINFER_MAX_CONTEXT    tokens one session may hold, instead of the profile's
+#   NINFER_KV_POOL_TOKENS the attention cache the sessions share, in tokens, instead of the profile's (0: every
+#                         session's full context at once)
+#   NINFER_HC_INT8=0|1    int8 copies of the hyper-connection mixers (--hc-int8); default: off for a model file
+#                         with NVFP4 experts, on otherwise (read from the file's manifest, not its name)
 #   NINFER_ALLOW_SWAP=1   start even though the process could be swapped (see the note below)
 set -euo pipefail
 
@@ -31,10 +42,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
 profile="${1:-two-sessions}"
 case "$profile" in
-  one-session)    lanes=1 context=524288 copies=1 ;;
-  two-sessions)   lanes=2 context=524288 copies=1 ;;
-  four-sessions)  lanes=4 context=262144 copies=0 ;;
-  eight-sessions) lanes=8 context=65536  copies=0 ;;
+  one-session|two-sessions|four-sessions|eight-sessions) ;;
   *) echo "unknown profile '$profile': one-session, two-sessions, four-sessions or eight-sessions" >&2; exit 2 ;;
 esac
 
@@ -46,6 +54,28 @@ port="${NINFER_PORT:-8080}"
 for f in "$server" "$model" "$ngram"; do
   [ -e "$f" ] || { echo "missing: $f" >&2; exit 1; }
 done
+
+# Which model file this is comes from its manifest (the expert banks' format, in the first megabytes of the file),
+# so a renamed file or a link is served the same way.
+if [ "$(head -c 16777216 "$model" | grep -a -c 'ggml_rec_nvfp4' || true)" -gt 0 ]; then nvfp4=1; else nvfp4=0; fi
+pool=0
+if [ "$nvfp4" = 1 ]; then
+  case "$profile" in
+    one-session)    lanes=1 context=1048576 copies=1 ;;
+    two-sessions)   lanes=2 context=1048576 copies=1 pool=1310720 ;;
+    four-sessions)  lanes=4 context=524288  copies=0 pool=1310720 ;;
+    eight-sessions) lanes=8 context=131072  copies=0 ;;
+  esac
+else
+  case "$profile" in
+    one-session)    lanes=1 context=524288 copies=1 ;;
+    two-sessions)   lanes=2 context=524288 copies=1 ;;
+    four-sessions)  lanes=4 context=262144 copies=0 ;;
+    eight-sessions) lanes=8 context=65536  copies=0 ;;
+  esac
+fi
+context="${NINFER_MAX_CONTEXT:-$context}"
+pool="${NINFER_KV_POOL_TOKENS:-$pool}"
 
 # The card: a Tesla V100 with 32 GB and nothing on it. The server takes the whole card.
 gpu="${NINFER_GPU:-}"
@@ -96,12 +126,24 @@ args=(
   --ram-headroom-mib 1024
   --hot-embedding-rows 8192
   --cpu-verify-workers "${NINFER_CPU_WORKERS:-16}"
-  --hc-int8 --moe-fused-route
+  --moe-fused-route
   --prefill-chunk 1024
 )
+# NVFP4 runs W4A16 throughout (the engine keeps every activation at 16 bits for an NVFP4 file), so its
+# hyper-connection mixers keep the checkpoint's BF16 weights; UD-Q6_K_XL reads int8 copies of them.
+# NINFER_HC_INT8 overrides.
+hc_int8="${NINFER_HC_INT8:-}"
+if [ -z "$hc_int8" ]; then
+  if [ "$nvfp4" = 1 ]; then hc_int8=0; else hc_int8=1; fi
+fi
+[ "$pool" != 0 ] && args+=(--kv-pool-tokens "$pool")
+[ "$hc_int8" = 1 ] && args+=(--hc-int8)
 [ "$copies" = 1 ] && args+=(--ngram-draft-tokens 15)
-# Several sessions decode in one pass and verify their drafts together (batched attention and drafter).
-[ "$lanes" -gt 1 ] && args+=(--mtp-rows-verify)
+# Several sessions decode in one pass and verify their drafts together (batched attention and drafter). While one
+# session reads a long prompt, the others decode between its steps for half as long as each step took: a short
+# request beside a 500,000-token prompt decodes at 46 to 49 tokens a second with NVFP4 and 22 to 23 with
+# UD-Q6_K_XL (3 without this), and the long prompt takes 7 and 14 percent longer while that lasts.
+[ "$lanes" -gt 1 ] && args+=(--mtp-rows-verify --prefill-decode-share 50)
 [ -n "${NINFER_API_KEY:-}" ] && args+=(--api-key "$NINFER_API_KEY")
 [ -n "${NINFER_ALLOWED_HOST:-}" ] && args+=(--allowed-host "$NINFER_ALLOWED_HOST")
 # Images: encoded in expert frames lent for the moment (NINFER_PARTIAL_WIDE_LEND above). The smaller media

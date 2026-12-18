@@ -1617,3 +1617,81 @@ Q5 5,120 x 17,408 217-240 against 204-213, Q4 4,096 x 5,120 77 against 57-58; on
    408-435 at 8): `sparse_moe`'s small-T route (2-46 tokens) costs about the same per token from eight tokens
    up on this card. Next: a V100 small-T MoE route that shares expert reads across tokens (the grouped prefill
    route's floor is 20 tokens, tuned on an RTX 5090).
+
+## NVFP4 with 16-bit activations (W4A16, 0.24.0-v100-qwen4.7)
+
+In `qwen4.6`, the NVFP4 file ran W4A8 at decode widths: single-token decode and draft verification rounded
+expert activations to Q8_1 for `dp4a`, and dense Q8_0 layers rounded activations to 8 bits. In
+`0.24.0-v100-qwen4.7`, the NVFP4 path computes with 16-bit activations at every width:
+
+- **Routed experts, one-token calls:** 4-bit weights times BF16 activations accumulated in FP32 with fused
+  multiply-adds in a fixed order (two partial sums of 16 per 32 values, then scaled). Weights widen with
+  byte-permute and an FP32 add instead of integer-to-float conversion (quarter rate on Volta); activations
+  stay transposed in shared memory.
+- **Routed experts, 2 or more tokens:** draft verification and concurrent decode run on FP16 tensor-core
+  expert kernels, decoding 4-bit weights to FP16 in registers (`NINFER_SM70_MOE_NVFP4_TC_COLUMNS`, default 2).
+- **Small-call NVFP4 tensor-core kernels:** calls of at most 16 token columns use kernels built for draft
+  verification. Each block is two warps over 8 columns (16 intermediates of an expert, or 64 of its output
+  rows), at eight blocks per SM. Each block finds its work directly from its index without a prefix sum over
+  the launch's jobs. Only the active column groups are staged and multiplied, a record word's nibbles multiply
+  in decode order (saving two byte permutes per word), a block's four FP8 scales are built as binary16 bit
+  patterns two per word without conversions, and 4-bit records load as aligned 16-byte reads. Arithmetic
+  matches the wider kernels (E2M1 value times UE4M3 scale is exact in FP16, `mma.m8n8k4` into FP32, fixed
+  addition order). `NINFER_SM70_MOE_NVFP4_NARROW=0` disables them. On the same server and day, these kernels
+  raised the 24-prompt decode mean from 184.9 to 203.4 tok/s (203.5 tok/s on the release build).
+
+  One routed-expert layer (`bench/ops/offloaded_moe_bench`, 8 of 256 experts per column, 2048 x 512 per
+  expert, median of 40 in µs; "shared" sets `NINFER_BENCH_SHARE=0.6`):
+
+  | Token columns | 1 | 2 | 3 | 4 | 5 | 6 | 8 | 12 | 16 |
+  |---|---|---|---|---|---|---|---|---|---|
+  | NVFP4, shared routing | 43.0 | 69.6 | 72.7 | 93.2 | 108.5 | 111.6 | 116.7 | 141.3 | 155.6 |
+  | NVFP4, independent routing | 43.0 | 69.6 | 103.4 | 113.7 | 139.3 | 162.8 | 183.3 | 272.4 | 338.9 |
+  | UD-Q6_K_XL (Q6_K), shared routing | 55.3 | 68.6 | 79.9 | 97.3 | 130.0 | 121.9 | 145.4 | 182.3 | 247.8 |
+  | UD-Q6_K_XL (Q6_K), independent routing | 55.3 | 75.8 | 100.4 | 127.0 | 159.7 | 180.2 | 233.5 | 318.5 | 416.8 |
+
+- **No 8-bit input cast for NVFP4 experts:** NVFP4 experts skip the 8-bit `moe-precast-input` cast (the
+  drafter's Q8_0 experts keep it), with decode speed unchanged.
+- **CPU parity and repeatable output:** by default, a verification call's missing NVFP4 experts are copied to
+  the GPU and computed on FP16 tensor cores, so greedy output does not depend on what the expert cache holds.
+  Checked with `tools/v100/qwen4_repeat_probe.py` (12 greedy 300-token prompts, two passes): a full-cache
+  server (10,239 / 10,240 experts) and `--expert-cache-mib 11000` (6,518 / 10,240, 63.7%) matched on 12 of 12
+  prompts across both passes. `NINFER_NVFP4_CPU_VERIFY=1` routes missing experts to the CPU (0 / 12 and 2 / 12
+  matching) as a speed option when experts do not fit in VRAM. Experts served from RAM by the CPU use the same
+  16-bit activation arithmetic, with an AVX2 + FMA rowdot chosen automatically on AVX2 CPUs: eight rows per
+  vector (one row per lane) with an 8 x 8 transpose, keeping scalar order so output is bit-identical to scalar
+  and to the GPU one-token kernel. At tensor-core widths, tests check CPU-served runs entry by entry against
+  either the GPU bits or the canonical CPU 16-bit-activation bits.
+- **Dense Q8_0 layers (A16 route):** each group of 32 activation values is scaled by a power of two so its
+  largest value lies in [2^14, 2^15) and stored as FP16 (exact for values at least 2^-31 times the group's
+  largest). K = 2048 and 4096 run on an FP16 tensor-core kernel, K = 512 on an FP32 kernel with half a warp
+  per row, and calls of 64 or more tokens take the FP16 tensor-core prefill route where supported or 16-token
+  chunks otherwise. Every Q8_0 linear of the NVFP4 file, including the 248,077-row output head (any row count
+  is handled), has a 16-bit route (`NINFER_GGML_Q8_A16=1`); a fallback to 8-bit prints a warning once.
+  Relative L2 error against an exact BF16 reference is 1.53e-3 to 1.68e-3 against 3.6e-3 to 3.9e-3 with 8-bit
+  activations. Non-multiple-of-16 FP32 heads (1,013 and 4,109 rows at K = 512, 2048 and 4096) measure 5.5e-8
+  to 7.4e-8 against 3.6e-3 to 4.2e-3.
+- **Hyper-connection mixer:** `deploy/v100-qwen4/serve.sh` reads the expert format from the model manifest and
+  omits `--hc-int8` for NVFP4 files, leaving mixer weights in BF16 (Q6 keeps `--hc-int8`; `NINFER_HC_INT8=0|1`
+  overrides).
+- **Shared attention cache (`--kv-pool-tokens N`):** NVFP4 experts occupy 16.87 GiB of VRAM against 24.61 GiB
+  for Q6, leaving about 9.6 GB free for the INT8 attention cache (11.75 KiB/token, 12 GiB for 1,048,576
+  tokens) before borrowing expert frames. With `--kv-pool-tokens N` (`--max-context <= N <= --max-context *
+  --max-concurrency`), each session can reach `--max-context` while active sessions together stay within `N`
+  tokens; a request that does not fit waits until another finishes rather than being refused. `serve.sh` sets
+  2 x 1,048,576 sharing 1,310,720 on NVFP4 `two-sessions` and 4 x 524,288 sharing 1,310,720 on `four-sessions`
+  (`NINFER_MAX_CONTEXT` and `NINFER_KV_POOL_TOKENS` override). On `two-sessions`, a 1,000,000-token prompt
+  with a 200,000-token prompt arriving 30 s later answered both correctly (256.3 s / 86.8 s first token;
+  74 / 14 tok/s decode). On `one-session`, a cold 1,000,000-token prompt reached its first token in 207.2 s
+  (4,520 tok/s, 84 tok/s decode, 31,862 MiB of 32,768 VRAM).
+- **Decoding beside a long prompt (`--prefill-decode-share 50`):** multi-session profiles pass
+  `--prefill-decode-share 50` so other sessions decode between long prefill steps for half as long as each
+  step took. Beside a 500,000-token prompt on `two-sessions`, a short request gets its first token in 2.5 to
+  3.0 s and decodes at 46.1 to 49.0 tok/s on NVFP4 and 21.6 to 23.4 on Q6 (against 3.0 and 2.8 without the
+  option). The long prompt takes 84.4 s instead of 78.8 s alone on NVFP4 (7% longer) and 98.2 s instead of
+  86.3 s on Q6 (14% longer).
+- **Unchanged and greedy output:** the UD-Q6_K_XL path, the MTP drafter's routed experts (Q8_0 routed experts
+  keep 8-bit activations; every drafted token is verified by the model), and the INT8 attention cache are
+  unchanged. Because one-token decode uses FP32 fused multiply-adds and multi-token calls use FP16 tensor
+  cores, greedy output can differ slightly alone and beside other requests or with different draft counts;
+  both are valid.

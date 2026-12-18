@@ -135,4 +135,24 @@ void gate_up_unit(CpuIsa isa, const RecordGeometry& geometry, const std::uint8_t
 void down_rows(CpuIsa isa, const RecordGeometry& geometry, const std::uint8_t* record,
                const A8Act* h, int ncols, int r0, int r1, std::uint16_t* const* y, const float* factors = nullptr);
 
+// A16 (W4A16): NVFP4 records keep their activations at 16 bits or more. The gate/up input is the BF16 x widened
+// exactly to FP32 and h, the gate/up output, stays FP32: nothing is cast to A8. The canonical A16 step of sub-block
+// s against one column a: lo = 0, lo = fma(w_j, a_j, lo) over values 0..15 in order, hi the same over 16..31, then
+// partial = fma(c, lo, partial), partial = fma(c1, hi, partial); the lane partials and the reduction as the A8
+// rowdot. The GPU's narrow kernels (moe_layer.cu, kA16) compute the same bits.
+constexpr bool is_a16_format(QType format) noexcept { return is_split_format(format); }
+void widen_bf16(const std::uint16_t* x, int k, float* out);
+// kAvx2: eight rows per vector, one row per lane (row_values_avx2_a16), the same bits as kScalar.
+void row_values_a16(CpuIsa isa, QType format, const std::uint8_t* matrix, std::size_t row_bytes, int k, int r0, int r1,
+                    const float* const* acts, int ncols, float* out);
+// NVFP4 rows [r0, r1), r1 - r0 a multiple of 8 (expert_avx2.cpp).
+void row_values_avx2_a16(const std::uint8_t* matrix, std::size_t row_bytes, int k, int r0, int r1,
+                         const float* const* acts, int ncols, float* out);
+// Gate/up unit u of an A16 record: intermediates kUnitRows u.. of every column, SwiGLU, into h[c] (FP32).
+void gate_up_unit_a16(CpuIsa isa, const RecordGeometry& geometry, const std::uint8_t* record, const float* const* x,
+                      int ncols, int u, float* const* h, const float* factors);
+// Down rows [r0, r1) of an A16 record against the FP32 h columns, rounded to BF16 into y[c][r].
+void down_rows_a16(CpuIsa isa, const RecordGeometry& geometry, const std::uint8_t* record, const float* const* h,
+                   int ncols, int r0, int r1, std::uint16_t* const* y, const float* factors);
+
 } // namespace ninfer::ops::offloaded_moe::detail

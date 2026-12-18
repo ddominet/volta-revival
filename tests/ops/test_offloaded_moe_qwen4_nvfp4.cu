@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -48,6 +49,14 @@ constexpr int kExperts = 256, kTopK = 8;
 constexpr QType kFormat = QType::GGML_REC_NVFP4_NVFP4;
 
 bool g_small = false;
+
+// The engine's NVFP4 tensor-core threshold (moe_layer.cu): calls of at least this many columns use the FP16 tensor
+// cores.
+int nvfp4_tensor_core_columns() {
+    const char* v = std::getenv("NINFER_SM70_MOE_NVFP4_TC_COLUMNS");
+    const int n   = v != nullptr && *v != '\0' ? std::atoi(v) : 0;
+    return n >= 1 ? n : 2;
+}
 
 void cuda_ok(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
@@ -162,7 +171,9 @@ struct Routed {
     ops::MoeDispatch view;
     std::vector<std::int32_t> host_ids;
 
-    Routed(int t, std::mt19937& rng)
+    // share: how much of the logits' spread every column has in common (0: independent top-k sets; near 1: the
+    // columns route to the same experts, so a job holds most of the call's columns).
+    Routed(int t, std::mt19937& rng, float share = 0.0F)
         : logits(static_cast<std::size_t>(kExperts + 1) * t * 4), ids(static_cast<std::size_t>(kTopK) * t * 4),
           weights(static_cast<std::size_t>(kTopK) * t * 4), shared_gate(static_cast<std::size_t>(t) * 4),
           dispatch(ops::moe_dispatch_bytes(kExperts, kTopK * t)) {
@@ -171,8 +182,11 @@ struct Routed {
         routing.shared_gate = Tensor(shared_gate.p, DType::FP32, {t});
         view                = ops::carve_moe_dispatch(dispatch.p, kExperts, kTopK * t);
         std::normal_distribution<float> n(0.0F, 2.0F);
-        std::vector<float> host_logits(static_cast<std::size_t>(kExperts + 1) * t);
-        for (auto& v : host_logits) { v = n(rng); }
+        std::vector<float> host_logits(static_cast<std::size_t>(kExperts + 1) * t), common(kExperts + 1);
+        for (auto& v : common) { v = n(rng); }
+        for (std::size_t i = 0; i < host_logits.size(); ++i) {
+            host_logits[i] = (1.0F - share) * n(rng) + share * common[i % (kExperts + 1)];
+        }
         logits.copy_from_host(host_logits.data(), host_logits.size() * 4);
         const Tensor lt(logits.p, DType::FP32, {kExperts + 1, t});
         ops::moe_route_dispatch(lt, kTopK, routing, view, nullptr, nullptr);
@@ -332,20 +346,47 @@ void test_widths(const Bank& bank, std::mt19937& rng) {
     om::CpuMissService service({layer}, cpu_options);
     const ops::MoeCpuChannel channel   = service.channel(0);
     const std::uint64_t served_before  = service.served_experts();
-    const std::vector<int> widths = g_small ? std::vector<int>{1, 9} : std::vector<int>{1, 3, 8, 9, 64, 1024, 4608};
+    // (columns, share): independent routing at every width, and at verify widths routing the columns share, where
+    // jobs hold up to all of the call's columns (the 16-column kernels' second group of 8, a group partly filled).
+    struct Width {
+        int columns;
+        float share;
+    };
+    const std::vector<Width> widths = g_small ? std::vector<Width>{{1, 0.0F}, {9, 0.0F}, {12, 0.95F}}
+                                              : std::vector<Width>{{1, 0.0F},  {3, 0.0F},    {8, 0.0F},    {9, 0.0F},
+                                                                   {6, 0.95F}, {12, 0.95F},  {16, 0.95F},  {64, 0.0F},
+                                                                   {1024, 0.0F}, {4608, 0.0F}};
     const auto parts = om::record_geometry(kFormat, kShape);
-    for (const int columns : widths) {
-        const Routed r(columns, rng);
+    for (const Width& width : widths) {
+        const int columns = width.columns;
+        const Routed r(columns, rng, width.share);
+        int widest_job = 0;
+        {
+            std::vector<int> per_expert(kExperts, 0);
+            for (const std::int32_t e : r.host_ids) { widest_job = std::max(widest_job, ++per_expert[e]); }
+        }
         const auto x = random_x(columns, rng);
         DeviceBuffer x_dev(x.size() * 2);
         x_dev.copy_from_host(x.data(), x.size() * 2);
         std::vector<std::vector<std::uint16_t>> results;
         for (const Placement& p : kPlacements) { results.push_back(run(bank, p, r, x_dev, columns, false)); }
         results.push_back(run(bank, kPlacements[2], r, x_dev, columns, true));
+        // Each CPU-served run on its own must have had the CPU serve (the count is cumulative over the test).
+        std::uint64_t served[3] = {service.served_experts(), 0, 0};
         results.push_back(run(bank, kPlacements[2], r, x_dev, columns, false, &channel));
+        served[1] = service.served_experts();
         results.push_back(run(bank, kPlacements[1], r, x_dev, columns, true, &channel, /*separate_wait=*/true));
+        served[2] = service.served_experts();
+        if (columns <= cpu_options.max_columns) {
+            check(served[1] > served[0], "nvfp4: the CPU served nothing in the staged run at T=" + std::to_string(columns));
+            check(served[2] > served[1],
+                  "nvfp4: the CPU served nothing in the zero-copy run at T=" + std::to_string(columns));
+        }
         check(service.failure().empty(), "nvfp4: the CPU miss service failed: " + service.failure());
-        const bool tensor = om::hmma::enabled() && columns >= om::hmma::kMinColumns &&
+        // NVFP4 calls of two or more columns take the FP16 tensor cores (moe_layer.cu, nvfp4_tensor_core_columns),
+        // CPU-served misses or not: a CPU-served run then mixes the tensor cores' bits with the CPU's canonical A16
+        // ones, so it is held to the exact value, not to the device runs' bits.
+        const bool tensor = om::hmma::enabled() && columns >= nvfp4_tensor_core_columns() &&
                             om::hmma::serves(parts.gate_up, parts.down);
         // On sm_70 a call this wide runs the FP16 tensor-core kernels unless the CPU serves misses: the placements
         // agree bit for bit among themselves, the CPU-served runs among themselves (canonical, as narrower calls).
@@ -353,7 +394,7 @@ void test_widths(const Bank& bank, std::mt19937& rng) {
         const bool split       = tensor && columns <= cpu_options.max_columns;
         for (std::size_t i = 1; i < results.size(); ++i) {
             const std::size_t ref = split && i >= cpu ? cpu : 0;
-            if (i == ref) { continue; }
+            if (i == ref || (tensor && i >= cpu)) { continue; }
             const std::size_t extra = i - std::size(kPlacements);
             const std::string name  = i < std::size(kPlacements) ? kPlacements[i].name
                                       : extra == 0              ? "moe_experts_narrow staged-4"
@@ -362,6 +403,40 @@ void test_widths(const Bank& bank, std::mt19937& rng) {
             check(results[i] == results[ref], "nvfp4: " + name + " differs from " +
                                                   (ref == 0 ? kPlacements[0].name : "staged-4 + CPU misses") +
                                                   " at T=" + std::to_string(columns));
+        }
+        if (tensor) {
+            // At a tensor-core width a CPU-served run mixes the two arithmetics entry by entry: an entry the GPU
+            // computed has the device run's bits, one the CPU served has the CPU route's canonical A16 bits for
+            // that expert and column (expert_forward_cpu; its scalar and AVX2 routes agree, test_cpu_isas).
+            const om::CpuIsa isa = om::best_cpu_isa();
+            for (std::size_t run_index = cpu; run_index < results.size(); ++run_index) {
+                int from_cpu = 0, from_gpu = 0;
+                for (int entry = 0; entry < columns * kTopK; ++entry) {
+                    const std::size_t at = static_cast<std::size_t>(entry) * kH;
+                    if (std::equal(results[run_index].begin() + at, results[run_index].begin() + at + kH,
+                                   results[0].begin() + at)) {
+                        ++from_gpu;
+                        continue;
+                    }
+                    const int expert = r.host_ids[entry], column = entry / kTopK;
+                    std::vector<std::uint16_t> want(kH);
+                    const std::uint16_t* xp[1] = {x.data() + static_cast<std::size_t>(column) * kH};
+                    std::uint16_t* wp[1]       = {want.data()};
+                    om::expert_forward_cpu(isa, kFormat, kShape, bank.records[expert].data(), 1, xp, wp,
+                                           bank.factors.data() + 3 * expert);
+                    check(std::equal(want.begin(), want.end(), results[run_index].begin() + at),
+                          "nvfp4: entry " + std::to_string(entry) + " of CPU-served run " +
+                              std::to_string(run_index - cpu) + " at T=" + std::to_string(columns) +
+                              " has neither the GPU's bits nor the CPU route's");
+                    ++from_cpu;
+                }
+                if (columns <= cpu_options.max_columns) {
+                    check(from_cpu > 0, "nvfp4: CPU-served run " + std::to_string(run_index - cpu) + " at T=" +
+                                            std::to_string(columns) + " has no CPU-computed entry");
+                }
+                std::printf("nvfp4+nvfp4      T=%-4d CPU-served run %zu: %d entries the GPU's bits, %d the CPU route's\n",
+                            columns, run_index - cpu, from_gpu, from_cpu);
+            }
         }
         std::map<int, int> sample;
         for (int slot = 0; slot < kTopK; ++slot) { sample[slot] = 1; }
@@ -392,9 +467,10 @@ void test_widths(const Bank& bank, std::mt19937& rng) {
                           ": the tensor-core route is outside its criterion against FP64 (normwise " +
                           std::to_string(t.normwise) + ")");
             }
-            // The canonical run (the CPU-served one at a tensor-core width) against the A8 formula.
+            // The canonical run (the CPU-served one at a tensor-core width) against the exact value: NVFP4 is A16
+            // (no A8 casts) on the canonical route.
             const bool canonical = !tensor || split;
-            const auto c = measure(got(split ? cpu : 0), canonical ? oracle(bank.records[expert].data(), f, xc, true) : exact);
+            const auto c = measure(got(split ? cpu : 0), exact);
             check(canonical ? accept(c) : c.finite && c.normwise <= bound,
                   "nvfp4: entry " + std::to_string(entry) + " T=" + std::to_string(columns) +
                       " is outside its criterion against FP64 (normwise " + std::to_string(c.normwise) + ", worst " +
@@ -402,9 +478,10 @@ void test_widths(const Bank& bank, std::mt19937& rng) {
             worst_norm = std::max(worst_norm, c.normwise);
             worst_elem = std::max(worst_elem, c.worst);
         }
-        std::printf("nvfp4+nvfp4      T=%-4d %zu runs bit-identical; %zu entries vs FP64 (%s): normwise %.2e, worst %.2e\n",
-                    columns, results.size(), sample.size(),
-                    !tensor || split ? "A8 formula" : "exact, tensor cores", worst_norm, worst_elem);
+        std::printf("nvfp4+nvfp4      T=%-4d (widest job %d columns) %zu runs bit-identical; %zu entries vs FP64 (%s): "
+                    "normwise %.2e, worst %.2e\n",
+                    columns, widest_job, results.size(), sample.size(),
+                    !tensor || split ? "exact, canonical A16" : "exact, tensor cores", worst_norm, worst_elem);
     }
     // The CPU really served some (a run that silently kept every miss on the GPU would pass the comparison).
     check(service.served_experts() > served_before, "nvfp4: the CPU served no expert");
@@ -435,12 +512,12 @@ void test_cpu_isas(const Bank& bank, std::mt19937& rng) {
             om::expert_forward_cpu(om::CpuIsa::kAvx2, kFormat, kShape, bank.records[e].data(), ncols, xp, ap, f);
             check(ys == ya, "nvfp4: the AVX2 CPU route differs from the scalar one (expert " + std::to_string(e) +
                                 ", " + std::to_string(ncols) + " columns)");
-            const auto want = oracle(bank.records[e].data(), f, xp[0], true);
+            const auto want = oracle(bank.records[e].data(), f, xp[0], false);
             check(accept(measure(std::span<const std::uint16_t>(ys).subspan(0, kH), want)),
                   "nvfp4: the CPU route is outside its criterion against FP64 (expert " + std::to_string(e) + ")");
         }
     }
-    std::printf("nvfp4 CPU routes: scalar and AVX2 bit-identical, within the A8 criterion\n");
+    std::printf("nvfp4 CPU routes: scalar and AVX2 bit-identical, within the A16 criterion against the exact value\n");
 }
 
 } // namespace

@@ -445,6 +445,9 @@ struct ProgramOptions {
     // Elastic KV: the tokens of KV backed at startup (0: Infernix's 32,768). Lower values grow the
     // pool from the expert frames at admission and return it at the request's end.
     std::uint32_t kv_base_tokens = 0;
+    // FlashNextOptions::kv_pool_tokens: the KV pool in tokens, between max_context and lanes x max_context
+    // (0: lanes x max_context). The pool's pages are shared: a lane takes its request's extent at binding.
+    std::uint32_t kv_pool_tokens = 0;
     // The host-to-device link rate in bytes per second; 0 measures it at startup.
     double link_bytes_per_second = 0.0;
     // MTP speculative decoding: the most drafts one round verifies (1..7; 0 disables). The model

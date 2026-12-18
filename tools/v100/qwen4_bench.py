@@ -5,6 +5,7 @@
     qwen4_bench.py multi  OUT.jsonl --url http://127.0.0.1:8080 --sessions 1,2 --lengths 2048,30000,121000
     qwen4_bench.py decode-set OUT.jsonl --url http://127.0.0.1:8080
     qwen4_bench.py decode-ctx OUT.jsonl --url http://127.0.0.1:8080 --ctx 2k,30k,121k,512k
+    qwen4_bench.py beside OUT.jsonl --url http://127.0.0.1:8080 --beside-length 500000
     qwen4_bench.py report OUT.jsonl [MORE.jsonl ...]
 
 single  decode speed on four cases (math, edit, code, story), cold prompts by length, then a warm turn on top
@@ -17,6 +18,9 @@ decode-ctx  every decode workload at each context length. For each length one do
         prompt answered with "OK"); then each workload is asked as the next turn of that conversation, so the whole
         document is in context while the answer is written and only the new turn is processed. Workloads: the 24
         prompts of decode-set (one answer each) and the edit, code, math and story cases (--ctx-trials answers each).
+beside  a short request while another session reads a long prompt: one short generation on an idle server, then
+        a prompt of --beside-length tokens is sent and, --beside-delay seconds later, three short generations
+        one after another. Needs a server with at least two sessions.
 report  prints the records of one or more result files as Markdown tables.
 
 How a prompt is built: reference text cut to the requested length, a one-line "registry entry" hidden in its
@@ -51,7 +55,7 @@ QUESTION = ("\n\nQuestion: According to the Apollo-Nine Registry Entry in the te
             "identification tag for project Apollo-Nine? State the exact tag first, then summarize three other "
             "topics mentioned in the compilation.")
 LENGTHS = {"2k": 2048, "8k": 8192, "15k": 15000, "30k": 30000, "60k": 60000, "121k": 121000,
-           "261k": 261000, "512k": 500000}
+           "261k": 261000, "512k": 500000, "750k": 750000, "1m": 1000000}
 # Matmul work a prompt token costs in this model (cuBLAS products, expert MoE, router, attention), measured with
 # a per-call trace of a 30.6K-token prompt: 5.98 GFLOP. Prompt tokens a second times this is the TFLOPS column.
 GFLOP_PER_TOKEN = 5.98
@@ -272,6 +276,36 @@ def run_multi(client, out, a):
                       "tags": sum(r["tag"] for r in rs), **gpu(a.gpu)})
 
 
+BESIDE_PROMPT = "Write a short story about a lighthouse keeper, about 150 words."
+
+
+def run_beside(client, out, a):
+    def short(case, index):
+        started = time.monotonic()
+        t, usage, _ = client.converse([{"role": "user", "content": BESIDE_PROMPT}], False, 0.6, 200)
+        log(out, {"phase": "beside", "case": case, "index": index, "completion": usage.get("completion_tokens"),
+                  "first_token_s": round((t.get("prompt_ms") or 0) / 1000, 2),
+                  "decode_tps": round(t.get("predicted_per_second") or 0, 1),
+                  "wall_s": round(time.monotonic() - started, 2)})
+    short("alone", 0)
+    tokens = a.beside_length
+    with cf.ThreadPoolExecutor(1) as pool:
+        started = time.monotonic()
+        long = pool.submit(lambda: client.chat([{"role": "user", "content": client.document(tokens) + QUESTION}],
+                                               a.max_tokens))
+        time.sleep(a.beside_delay)
+        for index in range(3):
+            short("beside", index)
+        r = long.result()
+        wall = time.monotonic() - started
+    first = r["wall_s"] - ((r["completion"] or 0) / r["decode_tps"] if r["decode_tps"] else 0)
+    log(out, {"phase": "multi", "sessions": 1, "prompt_tokens": tokens, "wall_s": round(wall, 2),
+              "prompt_n": [r["prompt_n"]], "first_token_s": [round(first, 2)],
+              "session_pp_tps": [r["prefill_tps"]], "session_decode_tps": [r["decode_tps"]],
+              "total_pp_tps": round((r["prompt_n"] or 0) / first, 1), "total_decode_tps": r["decode_tps"],
+              "tags": int(r["tag"]), **gpu(a.gpu)})
+
+
 def report(paths):
     records = [json.loads(line) for path in paths for line in Path(path).read_text().splitlines() if line.strip()]
     decode = {}
@@ -332,6 +366,12 @@ def report(paths):
         new_tokens = max((r.get("prompt_n") or 0) for r in ctx)
         print(f"\ndecode tok/s, mean (range) over the answers. The document came from the cache for {len(reused)} "
               f"of {len(ctx)} answers; the most tokens any answer had to process first was {new_tokens:,}.")
+    beside = [r for r in records if r["phase"] == "beside"]
+    if beside:
+        print("\n| short request | first token | decode tok/s |\n|---|---|---|")
+        for r in beside:
+            print(f"| {'on an idle server' if r['case'] == 'alone' else 'beside the long prompt'} | "
+                  f"{r['first_token_s']:.1f} s | {r['decode_tps']:.1f} |")
     multi = [r for r in records if r["phase"] == "multi"]
     if multi:
         print("\n| prompt tokens each | sessions | first token, each | prompt tok/s, all | TFLOPS | decode tok/s, each "
@@ -346,7 +386,7 @@ def report(paths):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("mode", choices=["single", "multi", "decode-set", "decode-ctx", "report"])
+    p.add_argument("mode", choices=["single", "multi", "decode-set", "decode-ctx", "beside", "report"])
     p.add_argument("out", nargs="+", help="result file (JSON lines, appended); several files for report")
     p.add_argument("--url", default="http://127.0.0.1:8080")
     p.add_argument("--model", default="qwen4-35b-a3b")
@@ -363,6 +403,8 @@ def main():
     p.add_argument("--ctx", default="2k,8k,30k,60k,121k,261k,512k", help="decode-ctx: context lengths")
     p.add_argument("--ctx-trials", type=int, default=2, help="decode-ctx: answers per edit/code/math/story case")
     p.add_argument("--ctx-set", type=int, default=24, help="decode-ctx: how many of the 24 varied prompts")
+    p.add_argument("--beside-length", type=int, default=500000, help="beside: tokens of the long prompt")
+    p.add_argument("--beside-delay", type=float, default=15, help="beside: seconds before the short requests start")
     a = p.parse_args()
     if a.mode == "report":
         return report(a.out)
@@ -372,7 +414,7 @@ def main():
     with path.open("a") as out:
         client.chat([{"role": "user", "content": "Warm up. Reply OK."}], 8)
         {"single": run_single, "multi": run_multi, "decode-set": run_decode_set,
-         "decode-ctx": run_decode_ctx}[a.mode](client, out, a)
+         "decode-ctx": run_decode_ctx, "beside": run_beside}[a.mode](client, out, a)
     report([path])
 
 

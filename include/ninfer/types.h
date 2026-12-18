@@ -762,6 +762,11 @@ struct FlashNextOptions {
     // Tokens of KV backed at startup; requests needing more borrow it from the expert cache (0:
     // 32,768). Measurement and tests.
     std::uint32_t kv_base_tokens = 0;
+    // The KV pool every session's context comes out of, in tokens (--kv-pool-tokens; 0: sessions x --max-context,
+    // every session may hold a full context at once). A smaller pool lets each session reach --max-context while
+    // the sessions together stay within the pool: a request whose prompt and output do not fit beside the others
+    // waits for one of them to finish. At least --max-context.
+    std::uint32_t kv_pool_tokens = 0;
     // MTP speculation (--spec mtp): the draft-length policy's cost of one more verified column
     // relative to a plain round, and a measurement mode that always drafts --draft-tokens.
     double mtp_width_cost = 0.38;

@@ -39,6 +39,10 @@ void run(const std::uint8_t* codes, const __nv_bfloat16* x, float* logits, std::
          cudaStream_t stream) {
     static_assert(detail::ggml_k_registered(F, K), "the decode route compiles this head format at this K");
     if constexpr (F == QType::GGML_Q8_0) {
+        if (detail::ggml_q8_a16_enabled() &&
+            detail::ggml_q8_a16_fp32_launch(codes, x, logits, rows, K, columns, stream)) {
+            return;
+        }
         if (detail::ggml_q8_hmma_covers(K)) {
             for (std::int32_t first = 0; first < columns;) {
                 const std::int32_t width = std::min(detail::kGgmlQ8HmmaMaxTokens, columns - first);
